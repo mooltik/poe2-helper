@@ -8,8 +8,9 @@ use crate::memory::types::{read_val, StdBucket, StdMap, StdVector};
 use crate::memory::{is_valid_addr, ProcessMemory};
 use anyhow::{Context, Result};
 use entity::{
-    parse_entity_meta, read_buffs, read_life, read_render, update_entity_dynamic, BuffEntry,
-    CachedEntityMeta, EntityKind, EntitySnapshot, LifeData,
+    parse_entity_meta, read_actor_skills, read_buffs, read_life, read_render,
+    update_entity_dynamic, BuffEntry, CachedEntityMeta, EntityKind, EntitySnapshot, LifeData,
+    PlayerSkillInfo,
 };
 use glam::{Mat4, Vec2};
 use std::collections::HashMap;
@@ -85,6 +86,9 @@ pub struct GameSnapshot {
     pub player_terrain_height: f32,
     pub player_life: LifeData,
     pub player_buffs: Vec<BuffEntry>,
+    pub player_skills: Vec<PlayerSkillInfo>,
+    pub player_actor_addr: u64,
+    pub player_comps: Vec<(String, u64)>,
     pub flask_active: [bool; 5],
     pub flask_charges: [i32; 5],
     pub w2s_matrix: Mat4,
@@ -115,6 +119,9 @@ impl Default for GameSnapshot {
             player_terrain_height: 0.0,
             player_life: LifeData::default(),
             player_buffs: Vec::new(),
+            player_skills: Vec::new(),
+            player_actor_addr: 0,
+            player_comps: Vec::new(),
             flask_active: [false; 5],
             flask_charges: [0; 5],
             w2s_matrix: Mat4::IDENTITY,
@@ -145,6 +152,7 @@ pub struct GameReader {
     entity_meta_cache: HashMap<u64, CachedEntityMeta>,
     comp_name_cache: HashMap<u64, String>,
     buff_def_cache: HashMap<u64, (String, u8)>,
+    skill_name_cache: HashMap<u64, String>,
     flask_frame_skip: u32,
     cached_flask_charges: [i32; 5],
     last_connect_attempt: Instant,
@@ -171,6 +179,7 @@ impl GameReader {
             entity_meta_cache: HashMap::new(),
             comp_name_cache: HashMap::new(),
             buff_def_cache: HashMap::new(),
+            skill_name_cache: HashMap::new(),
             flask_frame_skip: 0,
             cached_flask_charges: [0; 5],
             last_connect_attempt: Instant::now() - Duration::from_secs(10),
@@ -420,6 +429,7 @@ impl GameReader {
             }
             if let Some(p_meta) = self.entity_meta_cache.get(&local_player_ptr) {
                 snap.player_id = p_meta.id;
+                snap.player_comps = p_meta.comp_addrs.iter().map(|(k, v)| (k.clone(), *v)).collect();
                 if let Some(&r_addr) = p_meta.comp_addrs.get("Render") {
                     if let Some((_, _, grid, th)) = read_render(&mem, r_addr) {
                         snap.player_grid = grid;
@@ -436,6 +446,11 @@ impl GameReader {
                         read_buffs(&mem, b_addr, p_meta.id, &mut self.buff_def_cache);
                     snap.player_buffs = buffs;
                     snap.flask_active = flask_active;
+                }
+                if let Some(&a_addr) = p_meta.comp_addrs.get("Actor") {
+                    snap.player_actor_addr = a_addr;
+                    snap.player_skills =
+                        read_actor_skills(&mem, a_addr, &mut self.skill_name_cache);
                 }
             }
         }

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -11,6 +12,8 @@ pub struct AppConfig {
     pub healthbars: HealthBarsConfig,
     pub alerts: AlertsConfig,
     pub autoflask: AutoFlaskConfig,
+    #[serde(default)]
+    pub skills: SkillsConfig,
 }
 
 fn default_true() -> bool {
@@ -36,6 +39,18 @@ pub struct RadarConfig {
     pub show_poi_labels: bool,
     pub show_poi_paths: bool,
     pub show_straight_line: bool,
+    #[serde(default = "default_true")]
+    pub route_exits: bool,
+    #[serde(default = "default_true")]
+    pub route_bosses: bool,
+    #[serde(default = "default_true")]
+    pub route_quests: bool,
+    #[serde(default = "default_true")]
+    pub route_stashes: bool,
+    #[serde(default = "default_true")]
+    pub route_valuable_items: bool,
+    #[serde(default)]
+    pub route_mechanics: bool,
     #[serde(default = "default_poi_line_opacity")]
     pub poi_line_opacity: f32,
     pub show_monsters: bool,
@@ -74,11 +89,280 @@ pub struct HealthBarsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AlertsConfig {
     pub show_hud_panel: bool,
     pub show_buffs_hud: bool,
     pub alert_rare_unique_nearby: bool,
     pub show_world_threat_lines: bool,
+    pub show_center_debuffs: bool,
+    pub debuffs_x_offset: f32,
+    pub debuffs_y_offset: f32,
+    pub debuffs_skin: SkillBarSkin,
+    pub debuffs_layout: SkillBarLayout,
+    pub debuffs_width: f32,
+    pub debuffs_height: f32,
+    pub debuffs_thickness: f32,
+    pub debuffs_spacing: f32,
+    pub debuffs_bg_opacity: f32,
+    pub debuffs_max_visible: usize,
+    pub debuffs_sound_enabled: bool,
+    pub debuffs_sound: SoundPreset,
+    pub debuffs_custom_sound_path: String,
+    pub debuffs_sound_volume: f32,
+    pub show_zone_mechanics: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            show_hud_panel: true,
+            show_buffs_hud: true,
+            alert_rare_unique_nearby: true,
+            show_world_threat_lines: true,
+            show_center_debuffs: true,
+            debuffs_x_offset: -260.0,
+            debuffs_y_offset: -60.0,
+            debuffs_skin: SkillBarSkin::HorizontalBars,
+            debuffs_layout: SkillBarLayout::Vertical,
+            debuffs_width: 175.0,
+            debuffs_height: 24.0,
+            debuffs_thickness: 3.5,
+            debuffs_spacing: 5.0,
+            debuffs_bg_opacity: 0.85,
+            debuffs_max_visible: 6,
+            debuffs_sound_enabled: true,
+            debuffs_sound: SoundPreset::AlarmDoubleBeep,
+            debuffs_custom_sound_path: String::new(),
+            debuffs_sound_volume: 0.70,
+            show_zone_mechanics: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoundPreset {
+    None,
+    SoftGlass,
+    IosNote,
+    IosTriTone,
+    SoftDroplet,
+    WarmMarimba,
+    SoftPop,
+    VelvetChime,
+    SilkBell,
+    AlertBuzzer,
+    DangerSiren,
+    AlarmDoubleBeep,
+    AcidHiss,
+    LowDread,
+    StaticZap,
+    NeonDing,
+    ArcadeUp,
+    CyberBlip,
+    AnimeSparkle,
+    BassThump,
+    CustomFile,
+}
+
+impl SoundPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Muted",
+            Self::SoftGlass => "macOS Glass (Soft)",
+            Self::IosNote => "iOS Note (Soft)",
+            Self::IosTriTone => "iOS Tri-Tone (Soft)",
+            Self::SoftDroplet => "Linux Ocean Drop (Soft)",
+            Self::WarmMarimba => "Warm Marimba (Soft)",
+            Self::SoftPop => "macOS Pop (Subtle)",
+            Self::VelvetChime => "Velvet Chime (Soft)",
+            Self::SilkBell => "Silk Bell (Soft)",
+            Self::AlertBuzzer => "Warning Buzzer (Harsh)",
+            Self::DangerSiren => "Danger Siren (Urgent)",
+            Self::AlarmDoubleBeep => "Medical Alarm (Sharp)",
+            Self::AcidHiss => "Toxic Glitch (Harsh)",
+            Self::LowDread => "Dread Horn (Dark)",
+            Self::StaticZap => "Shock Zap (Sharp)",
+            Self::NeonDing => "Neon Ding",
+            Self::ArcadeUp => "Arcade LevelUp",
+            Self::CyberBlip => "Cyber Blip",
+            Self::AnimeSparkle => "Anime Sparkle",
+            Self::BassThump => "Bass Thump",
+            Self::CustomFile => "Custom File (.mp3/.wav/.oga)",
+        }
+    }
+
+    pub const ALL: [Self; 21] = [
+        Self::None,
+        Self::SoftGlass,
+        Self::IosNote,
+        Self::IosTriTone,
+        Self::SoftDroplet,
+        Self::WarmMarimba,
+        Self::SoftPop,
+        Self::VelvetChime,
+        Self::SilkBell,
+        Self::AlarmDoubleBeep,
+        Self::AlertBuzzer,
+        Self::DangerSiren,
+        Self::AcidHiss,
+        Self::LowDread,
+        Self::StaticZap,
+        Self::NeonDing,
+        Self::ArcadeUp,
+        Self::CyberBlip,
+        Self::AnimeSparkle,
+        Self::BassThump,
+        Self::CustomFile,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillBarSkin {
+    ModernTiles,
+    GlassPill,
+    HorizontalBars,
+    VerticalBars,
+    MinimalLine,
+    NeonGlow,
+}
+
+impl SkillBarSkin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ModernTiles => "Modern Tiles",
+            Self::GlassPill => "iOS Glass Cards",
+            Self::HorizontalBars => "Horizontal Bars",
+            Self::VerticalBars => "Vertical Bars",
+            Self::MinimalLine => "Minimal Thin Line",
+            Self::NeonGlow => "Neon Cyber",
+        }
+    }
+
+    pub const ALL: [Self; 6] = [
+        Self::GlassPill,
+        Self::ModernTiles,
+        Self::HorizontalBars,
+        Self::VerticalBars,
+        Self::MinimalLine,
+        Self::NeonGlow,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillBarLayout {
+    Horizontal,
+    Vertical,
+}
+
+impl SkillBarLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "Horizontal Row",
+            Self::Vertical => "Vertical Column",
+        }
+    }
+
+    pub const ALL: [Self; 2] = [Self::Horizontal, Self::Vertical];
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSoundOverride {
+    pub preset: SoundPreset,
+    pub custom_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillDisplayMode {
+    AutoCooldowns,
+    ManualOnly,
+    AllDetected,
+}
+
+impl SkillDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoCooldowns => "Auto (CD skills + Manual)",
+            Self::ManualOnly => "Manual Only (Checked in Pool)",
+            Self::AllDetected => "All Detected Skills",
+        }
+    }
+
+    pub const ALL: [Self; 3] = [Self::AutoCooldowns, Self::ManualOnly, Self::AllDetected];
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillPoolEntry {
+    pub name: String,
+    pub show_on_bar: bool,
+    pub last_cooldown_ms: i32,
+    pub last_total_uses: i32,
+}
+
+impl Default for SkillPoolEntry {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            show_on_bar: true,
+            last_cooldown_ms: 0,
+            last_total_uses: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    pub pos_x_pct: f32,
+    pub pos_y_pct: f32,
+    pub tile_size: f32,
+    pub skin: SkillBarSkin,
+    pub layout: SkillBarLayout,
+    pub bar_width: f32,
+    pub bar_height: f32,
+    pub bar_thickness: f32,
+    pub item_spacing: f32,
+    pub bg_opacity: f32,
+    pub only_cooldown_skills: bool,
+    pub auto_add_to_pool: bool,
+    pub display_mode: SkillDisplayMode,
+    pub max_visible_skills: usize,
+    pub skill_pool: Vec<SkillPoolEntry>,
+    pub sound_enabled: bool,
+    pub sound_volume: f32,
+    pub default_sound: SoundPreset,
+    pub custom_sound_path: String,
+    pub per_skill_sounds: HashMap<String, SkillSoundOverride>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pos_x_pct: 0.50,
+            pos_y_pct: 0.77,
+            tile_size: 54.0,
+            skin: SkillBarSkin::GlassPill,
+            layout: SkillBarLayout::Horizontal,
+            bar_width: 58.0,
+            bar_height: 54.0,
+            bar_thickness: 3.0,
+            item_spacing: 6.0,
+            bg_opacity: 0.82,
+            only_cooldown_skills: true,
+            auto_add_to_pool: true,
+            display_mode: SkillDisplayMode::AutoCooldowns,
+            max_visible_skills: 0,
+            skill_pool: Vec::new(),
+            sound_enabled: true,
+            sound_volume: 0.75,
+            default_sound: SoundPreset::SoftGlass,
+            custom_sound_path: String::new(),
+            per_skill_sounds: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,7 +414,13 @@ impl Default for AppConfig {
                 minimap_x_offset: 0.0,
                 show_poi_labels: true,
                 show_poi_paths: true,
-                show_straight_line: true,
+                show_straight_line: false,
+                route_exits: true,
+                route_bosses: true,
+                route_quests: true,
+                route_stashes: true,
+                route_valuable_items: true,
+                route_mechanics: false,
                 poi_line_opacity: 0.38,
                 show_monsters: true,
                 show_normal_monsters: true,
@@ -162,12 +452,8 @@ impl Default for AppConfig {
                 bar_width: 82.0,
                 bar_height: 6.3,
             },
-            alerts: AlertsConfig {
-                show_hud_panel: true,
-                show_buffs_hud: true,
-                alert_rare_unique_nearby: true,
-                show_world_threat_lines: true,
-            },
+            alerts: AlertsConfig::default(),
+            skills: SkillsConfig::default(),
             autoflask: AutoFlaskConfig {
                 enabled: true,
                 pause_in_town_hideout: true,

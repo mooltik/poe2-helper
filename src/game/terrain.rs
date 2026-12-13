@@ -280,93 +280,163 @@ impl PartialOrd for Node {
     }
 }
 
-/// Fast downsampled A* pathfinder on walkable grid (step=2 cells for speed)
+fn snap_to_walkable(terrain: &TerrainData, pt: Vec2, max_radius: i32) -> Option<(i32, i32)> {
+    let cx = (pt.x.round() as i32).clamp(0, terrain.grid_width.saturating_sub(1) as i32);
+    let cy = (pt.y.round() as i32).clamp(0, terrain.grid_height.saturating_sub(1) as i32);
+    if terrain.is_walkable(cx, cy) {
+        return Some((cx, cy));
+    }
+    for r in 1..=max_radius {
+        for dx in -r..=r {
+            for dy in [-r, r] {
+                let x = cx + dx;
+                let y = cy + dy;
+                if terrain.is_walkable(x, y) {
+                    return Some((x, y));
+                }
+            }
+        }
+        for dy in (-r + 1)..r {
+            for dx in [-r, r] {
+                let x = cx + dx;
+                let y = cy + dy;
+                if terrain.is_walkable(x, y) {
+                    return Some((x, y));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn cell_walkable_coarse(terrain: &TerrainData, cx: i32, cy: i32, step: i32) -> bool {
+    let x = cx * step;
+    let y = cy * step;
+    if terrain.is_walkable(x, y) {
+        return true;
+    }
+    let half = step / 2;
+    terrain.is_walkable(x + half, y)
+        || terrain.is_walkable(x, y + half)
+        || terrain.is_walkable(x + half, y + half)
+}
+
+/// Fast weighted A* pathfinder on walkable grid (PoE-HUD style corridor navigation).
 pub fn find_path(terrain: &TerrainData, start: Vec2, goal: Vec2) -> Option<Vec<Vec2>> {
-    if terrain.walkable.is_empty() || terrain.grid_width == 0 {
+    if terrain.walkable.is_empty() || terrain.grid_width == 0 || terrain.grid_height == 0 {
         return None;
     }
-    if is_line_clear(terrain, start, goal) {
+    let (sx_raw, sy_raw) = snap_to_walkable(terrain, start, 24)?;
+    let (gx_raw, gy_raw) = snap_to_walkable(terrain, goal, 32)?;
+    let s_vec = Vec2::new(sx_raw as f32, sy_raw as f32);
+    let g_vec = Vec2::new(gx_raw as f32, gy_raw as f32);
+    if is_line_clear(terrain, s_vec, g_vec) {
         return Some(vec![start, goal]);
     }
-    const STEP: i32 = 3;
-    let sx = (start.x as i32 / STEP) * STEP;
-    let sy = (start.y as i32 / STEP) * STEP;
-    let gx = (goal.x as i32 / STEP) * STEP;
-    let gy = (goal.y as i32 / STEP) * STEP;
 
+    const STEP: i32 = 6;
+    let cw = ((terrain.grid_width as i32) + STEP - 1) / STEP;
+    let ch = ((terrain.grid_height as i32) + STEP - 1) / STEP;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let total_cells = (cw as usize) * (ch as usize);
+
+    let scx = (sx_raw / STEP).clamp(0, cw - 1);
+    let scy = (sy_raw / STEP).clamp(0, ch - 1);
+    let gcx = (gx_raw / STEP).clamp(0, cw - 1);
+    let gcy = (gy_raw / STEP).clamp(0, ch - 1);
+
+    let s_idx = (scy * cw + scx) as usize;
+    let g_idx = (gcy * cw + gcx) as usize;
+
+    let mut g_score = vec![i32::MAX; total_cells];
+    let mut parent = vec![u32::MAX; total_cells];
     let mut heap = BinaryHeap::new();
-    let mut dist: HashMap<(i32, i32), i32> = HashMap::new();
-    let mut parent: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
 
+    g_score[s_idx] = 0;
     heap.push(Node {
         cost: 0,
-        pos: (sx, sy),
+        pos: (scx, scy),
     });
-    dist.insert((sx, sy), 0);
 
     let dirs = [
-        (STEP, 0, 10),
-        (-STEP, 0, 10),
-        (0, STEP, 10),
-        (0, -STEP, 10),
-        (STEP, STEP, 14),
-        (STEP, -STEP, 14),
-        (-STEP, STEP, 14),
-        (-STEP, -STEP, 14),
+        (1, 0, 10),
+        (-1, 0, 10),
+        (0, 1, 10),
+        (0, -1, 10),
+        (1, 1, 14),
+        (1, -1, 14),
+        (-1, 1, 14),
+        (-1, -1, 14),
     ];
 
     let mut visited = 0usize;
-    let max_visited = 28_000usize;
-    let mut reached = None;
+    let max_visited = 65_000usize;
+    let mut reached_idx: Option<usize> = None;
 
-    while let Some(Node { pos, .. }) = heap.pop() {
+    while let Some(Node { pos: (cx, cy), .. }) = heap.pop() {
+        let idx = (cy * cw + cx) as usize;
         visited += 1;
         if visited > max_visited {
             break;
         }
-        if (pos.0 - gx).abs() <= STEP && (pos.1 - gy).abs() <= STEP {
-            reached = Some(pos);
+        if (cx - gcx).abs() <= 1 && (cy - gcy).abs() <= 1 {
+            reached_idx = Some(idx);
             break;
         }
-        let g = dist[&pos];
+        let g = g_score[idx];
         for (dx, dy, move_cost) in dirs {
-            let nx = pos.0 + dx;
-            let ny = pos.1 + dy;
-            if nx < 0 || ny < 0 || nx >= terrain.grid_width as i32 || ny >= terrain.grid_height as i32 {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            if nx < 0 || ny < 0 || nx >= cw || ny >= ch {
                 continue;
             }
-            if !terrain.is_walkable(nx, ny) {
-                continue;
-            }
+            let nidx = (ny * cw + nx) as usize;
             let ng = g + move_cost;
-            if ng < *dist.get(&(nx, ny)).unwrap_or(&i32::MAX) {
-                dist.insert((nx, ny), ng);
-                parent.insert((nx, ny), pos);
-                let h = ((nx - gx).abs() + (ny - gy).abs()) * 3;
-                heap.push(Node {
-                    cost: ng + h,
-                    pos: (nx, ny),
-                });
+            if ng >= g_score[nidx] {
+                continue;
             }
+            if nidx != g_idx && !cell_walkable_coarse(terrain, nx, ny, STEP) {
+                continue;
+            }
+            g_score[nidx] = ng;
+            parent[nidx] = idx as u32;
+            let adx = (nx - gcx).abs();
+            let ady = (ny - gcy).abs();
+            // Slightly weighted octile heuristic (1.25x) for fast full-zone routing
+            let h = (adx.max(ady) * 10 + adx.min(ady) * 4) * 5 / 4;
+            heap.push(Node {
+                cost: ng + h,
+                pos: (nx, ny),
+            });
         }
     }
 
-    let mut cur = reached?;
+    let mut cur = reached_idx?;
     let mut path = vec![goal];
-    while cur != (sx, sy) {
-        path.push(Vec2::new(cur.0 as f32, cur.1 as f32));
-        cur = *parent.get(&cur)?;
+    while cur != s_idx {
+        let cx = (cur as i32) % cw;
+        let cy = (cur as i32) / cw;
+        path.push(Vec2::new((cx * STEP + STEP / 2) as f32, (cy * STEP + STEP / 2) as f32));
+        let p = parent[cur];
+        if p == u32::MAX {
+            break;
+        }
+        cur = p as usize;
     }
     path.push(start);
     path.reverse();
 
-    // Smooth path greedily
+    // Smooth path greedily via line-of-sight string pulling
     if path.len() > 2 {
         let mut smoothed = vec![path[0]];
         let mut i = 0;
         while i + 1 < path.len() {
             let mut best = i + 1;
-            for j in ((i + 2)..path.len()).rev() {
+            let max_look = (i + 36).min(path.len());
+            for j in ((i + 2)..max_look).rev() {
                 if is_line_clear(terrain, path[i], path[j]) {
                     best = j;
                     break;

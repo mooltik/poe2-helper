@@ -140,6 +140,22 @@ pub const STATS_INTERNAL_VEC: usize = 0xF8;
 pub const STAT_IS_HIDDEN_MONSTER: i32 = 871;
 pub const STAT_IS_DEAD: i32 = 2423;
 
+// Actor component (PoE2 1.0)
+pub const ACTOR_ANIMATION_ID: usize = 0x8D0;
+pub const ACTOR_ACTIVE_SKILLS_VEC: usize = 0xB28;
+pub const ACTOR_COOLDOWNS_VEC: usize = 0xB40;
+pub const ACTIVE_SKILL_STRUCT_SIZE: usize = 16;
+pub const ACTIVE_SKILL_EQUIP_INFO: usize = 0x40;
+pub const ACTIVE_SKILL_GRANTED_ROW_PTR: usize = 0x48;
+pub const ACTIVE_SKILL_TOTAL_USES: usize = 0xE4;
+pub const ACTIVE_SKILL_COOLDOWN_MS: usize = 0xE8;
+pub const SKILL_CD_STRUCT_SIZE: usize = 0x50;
+pub const SKILL_CD_DAT_ID: usize = 0x08;
+pub const SKILL_CD_LIST_VEC: usize = 0x10;
+pub const SKILL_CD_MAX_USES: usize = 0x30;
+pub const SKILL_CD_TOTAL_MS: usize = 0x34;
+pub const SKILL_CD_EQUIP_INFO: usize = 0x3C;
+
 // Player component
 pub const PLAYER_NAME_WSTRING: usize = 0x168; // fallback check in Player.cs if needed
 

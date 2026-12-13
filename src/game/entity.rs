@@ -98,8 +98,19 @@ pub struct BuffEntry {
     pub time_left: f32,
     pub total_time: f32,
     pub charges: i16,
+    pub raw_stage: u32,
     pub flask_slot: i16,
     pub buff_type: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerSkillInfo {
+    pub skill_key: u32,
+    pub name: String,
+    pub total_uses: i32,
+    pub active_cooldowns: i32,
+    pub total_cooldown_ms: i32,
+    pub is_usable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -295,7 +306,15 @@ fn classify_entity(
                         || inner_path.contains("/Quest/")
                         || path.contains("Quest");
                     let is_unique = inner_rarity == Rarity::Unique;
-                    if is_quest || is_unique {
+                    let is_priced_candidate = inner_comps.contains_key("Stack")
+                        || inner_path.contains("/Currency/")
+                        || inner_path.contains("/SoulCore")
+                        || inner_path.contains("/Rune")
+                        || inner_path.contains("/Gems/")
+                        || inner_path.contains("/Waystone")
+                        || inner_path.contains("/Relic")
+                        || inner_path.contains("/Map");
+                    if is_quest || is_unique || is_priced_candidate {
                         let lbl = if !display_name.is_empty() {
                             display_name
                         } else {
@@ -513,11 +532,125 @@ pub fn read_buffs(
             time_left: read_val::<f32>(&ebuf, STATUS_EFFECT_TIME_LEFT).unwrap_or(0.0),
             total_time: read_val::<f32>(&ebuf, STATUS_EFFECT_TOTAL_TIME).unwrap_or(0.0),
             charges: read_val::<i16>(&ebuf, STATUS_EFFECT_CHARGES).unwrap_or(0),
+            raw_stage: read_val::<u32>(&ebuf, STATUS_EFFECT_RAW_STAGE).unwrap_or(0),
             flask_slot,
             buff_type,
         });
     }
     (list, flask_active)
+}
+
+fn is_plausible_skill_name(s: &str) -> bool {
+    let char_cnt = s.chars().count();
+    char_cnt >= 2
+        && s.chars().any(|c| c.is_alphabetic())
+        && s.chars().all(|c| !c.is_control())
+}
+
+fn read_skill_name(
+    mem: &ProcessMemory,
+    granted_row_ptr: u64,
+    cache: &mut HashMap<u64, String>,
+) -> String {
+    if let Some(cached) = cache.get(&granted_row_ptr) {
+        return cached.clone();
+    }
+    let mut name = String::new();
+    if let Some(p1) = mem.read::<u64>(granted_row_ptr) {
+        if is_valid_addr(p1) {
+            let s1 = mem.read_utf16_null(p1, 128);
+            if s1.chars().count() >= 2
+                && s1.chars().any(|c| c.is_ascii_alphabetic())
+                && s1.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            {
+                name = s1;
+            } else if let Some(p2) = mem.read::<u64>(p1) {
+                if is_valid_addr(p2) {
+                    let s2 = mem.read_utf16_null(p2, 128);
+                    if is_plausible_skill_name(&s2) {
+                        name = s2;
+                    }
+                }
+            }
+        }
+    }
+    cache.insert(granted_row_ptr, name.clone());
+    name
+}
+
+pub fn read_actor_skills(
+    mem: &ProcessMemory,
+    actor_addr: u64,
+    skill_name_cache: &mut HashMap<u64, String>,
+) -> Vec<PlayerSkillInfo> {
+    let Ok(abuf) = mem.read_bytes(actor_addr, ACTOR_COOLDOWNS_VEC + std::mem::size_of::<StdVector>()) else {
+        return Vec::new();
+    };
+    let skills_vec = read_val::<StdVector>(&abuf, ACTOR_ACTIVE_SKILLS_VEC).unwrap_or_default();
+    let cooldowns_vec = read_val::<StdVector>(&abuf, ACTOR_COOLDOWNS_VEC).unwrap_or_default();
+
+    // Map skill_key -> (active_cooldowns, max_uses, total_cooldown_ms)
+    let mut cd_map: HashMap<u32, (i32, i32, i32)> = HashMap::new();
+    let cd_count = cooldowns_vec.count(SKILL_CD_STRUCT_SIZE).min(128);
+    if cd_count > 0 && is_valid_addr(cooldowns_vec.first) {
+        if let Ok(cd_raw) = mem.read_bytes(cooldowns_vec.first, cd_count * SKILL_CD_STRUCT_SIZE) {
+            for cbuf in cd_raw.chunks_exact(SKILL_CD_STRUCT_SIZE) {
+                let key = read_val::<u32>(cbuf, SKILL_CD_EQUIP_INFO).unwrap_or(0);
+                let list_vec = read_val::<StdVector>(cbuf, SKILL_CD_LIST_VEC).unwrap_or_default();
+                let active_cnt = list_vec.count(0x10) as i32;
+                let max_uses = read_val::<i32>(cbuf, SKILL_CD_MAX_USES).unwrap_or(1).max(1);
+                let total_ms = read_val::<i32>(cbuf, SKILL_CD_TOTAL_MS).unwrap_or(0);
+                cd_map.insert(key, (active_cnt, max_uses, total_ms));
+            }
+        }
+    }
+
+    let skill_structs = mem.read_vec::<[u64; 2]>(skills_vec, 128);
+    let mut out = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    for pair in skill_structs {
+        let details_ptr = pair[0];
+        if !is_valid_addr(details_ptr) {
+            continue;
+        }
+        let Ok(sbuf) = mem.read_bytes(details_ptr, 0xF0) else {
+            continue;
+        };
+        let skill_key = read_val::<u32>(&sbuf, ACTIVE_SKILL_EQUIP_INFO).unwrap_or(0);
+        if (skill_key >> 16) < 0x8000 || !seen_keys.insert(skill_key) {
+            continue;
+        }
+        let granted_ptr = read_val::<u64>(&sbuf, ACTIVE_SKILL_GRANTED_ROW_PTR).unwrap_or(0);
+        if !is_valid_addr(granted_ptr) {
+            continue;
+        }
+        let name = read_skill_name(mem, granted_ptr, skill_name_cache);
+        if name.is_empty() {
+            continue;
+        }
+        let total_uses_raw = read_val::<i32>(&sbuf, ACTIVE_SKILL_TOTAL_USES).unwrap_or(1);
+        let cd_ms_raw = read_val::<i32>(&sbuf, ACTIVE_SKILL_COOLDOWN_MS).unwrap_or(0);
+
+        let (active_cd, max_uses, cd_ms_from_cd) = cd_map
+            .get(&skill_key)
+            .copied()
+            .unwrap_or((0, total_uses_raw.max(1), cd_ms_raw));
+
+        let total_uses = max_uses.max(total_uses_raw).max(1);
+        let total_cooldown_ms = cd_ms_from_cd.max(cd_ms_raw);
+        let is_usable = active_cd < total_uses;
+
+        out.push(PlayerSkillInfo {
+            skill_key,
+            name,
+            total_uses,
+            active_cooldowns: active_cd,
+            total_cooldown_ms,
+            is_usable,
+        });
+    }
+    out
 }
 
 pub fn update_entity_dynamic(

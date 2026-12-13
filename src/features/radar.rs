@@ -16,6 +16,84 @@ const STAIRS_TGTS_JSON: &str = include_str!("../../assets/stairs_tgt_files.txt")
 const TEMPLE_TGT_PREFIX: &str = "Metadata/Terrain/Leagues/Incursion/Tiles/Features/Waygates/WaygateDevice";
 const RUNESTONE_TGT_PREFIX: &str = "Metadata/Terrain/Leagues/Expedition/Tiles/CampaignRunes/";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoiCategory {
+    Exit,
+    Boss,
+    SideQuest,
+    Stash,
+    ValuableItem,
+    Mechanic,
+}
+
+impl PoiCategory {
+    fn route_enabled(self, cfg: &RadarConfig) -> bool {
+        match self {
+            Self::Exit => cfg.route_exits,
+            Self::Boss => cfg.route_bosses,
+            Self::SideQuest => cfg.route_quests,
+            Self::Stash => cfg.route_stashes,
+            Self::ValuableItem => cfg.route_valuable_items,
+            Self::Mechanic => cfg.route_mechanics,
+        }
+    }
+
+    fn route_color(self, alpha: u8) -> Color32 {
+        match self {
+            Self::Exit => Color32::from_rgba_unmultiplied(0, 230, 255, alpha),
+            Self::Boss => Color32::from_rgba_unmultiplied(255, 130, 35, alpha),
+            Self::SideQuest => Color32::from_rgba_unmultiplied(80, 255, 130, alpha),
+            Self::Stash => Color32::from_rgba_unmultiplied(255, 210, 45, alpha),
+            Self::ValuableItem => Color32::from_rgba_unmultiplied(255, 95, 230, alpha),
+            Self::Mechanic => Color32::from_rgba_unmultiplied(175, 130, 255, alpha),
+        }
+    }
+}
+
+struct PoiTarget {
+    key: String,
+    label: String,
+    loc: GVec2,
+    category: PoiCategory,
+    draw_label: bool,
+}
+
+fn classify_tgt_poi(tgt_key: &str, label: &str) -> PoiCategory {
+    let kl = tgt_key.to_ascii_lowercase();
+    let ll = label.to_ascii_lowercase();
+    if ll.contains("boss") || ll.contains("arena") || kl.contains("boss") || ll.starts_with("to devourer") {
+        return PoiCategory::Boss;
+    }
+    if ll.contains("vault")
+        || ll.contains("secret")
+        || ll.contains("riches")
+        || ll.contains("cache")
+        || ll.contains("chest")
+        || ll.contains("stash")
+        || ll.contains("strongbox")
+        || ll.contains("treasury")
+        || kl.contains("secret")
+        || kl.contains("vault")
+    {
+        return PoiCategory::Stash;
+    }
+    if (ll.contains('(') && !ll.contains("(waypoint)"))
+        || ll.contains("quest")
+        || ll.contains("hut")
+        || ll.contains("altar")
+        || ll.contains("shrine")
+        || ll.contains("relic")
+        || ll.contains("trial")
+        || ll.contains("skill gem")
+        || ll.contains("support gem")
+        || ll.contains("spirit")
+        || ll.contains("passive")
+    {
+        return PoiCategory::SideQuest;
+    }
+    PoiCategory::Exit
+}
+
 pub struct PoiDatabase {
     pub important_by_area: HashMap<String, HashMap<String, String>>,
     pub boss_tgts: HashSet<String>,
@@ -104,14 +182,21 @@ impl RadarState {
             self.ensure_map_texture(ctx, snap.area_hash, terrain, cfg.walkable_color);
         }
 
-        // Collect POI targets for current area
-        let mut pois: Vec<(String, String, GVec2)> = Vec::new();
+        // Collect POI targets for current area (terrain TGTs + live entities)
+        let mut pois: Vec<PoiTarget> = Vec::new();
         for area_key in [snap.area_id.as_str(), "common"] {
             if let Some(map) = self.poi_db.important_by_area.get(area_key) {
                 for (tgt_key, label) in map {
                     if let Some(locs) = terrain.tgt_locations.get(tgt_key) {
+                        let cat = classify_tgt_poi(tgt_key, label);
                         for (idx, &loc) in locs.iter().enumerate() {
-                            pois.push((format!("{area_key}|{tgt_key}|{idx}"), label.clone(), loc));
+                            pois.push(PoiTarget {
+                                key: format!("{area_key}|{tgt_key}|{idx}"),
+                                label: label.clone(),
+                                loc,
+                                category: cat,
+                                draw_label: true,
+                            });
                         }
                     }
                 }
@@ -120,32 +205,116 @@ impl RadarState {
         for (tgt_key, locs) in &terrain.tgt_locations {
             if self.poi_db.boss_tgts.contains(tgt_key) {
                 for (idx, &loc) in locs.iter().enumerate() {
-                    pois.push((format!("boss|{tgt_key}|{idx}"), "BOSS".to_string(), loc));
+                    pois.push(PoiTarget {
+                        key: format!("boss|{tgt_key}|{idx}"),
+                        label: "BOSS".to_string(),
+                        loc,
+                        category: PoiCategory::Boss,
+                        draw_label: true,
+                    });
                 }
             } else if self.poi_db.stairs_tgts.contains(tgt_key) {
                 for (idx, &loc) in locs.iter().enumerate() {
-                    pois.push((format!("stairs|{tgt_key}|{idx}"), "Stairs".to_string(), loc));
+                    pois.push(PoiTarget {
+                        key: format!("stairs|{tgt_key}|{idx}"),
+                        label: "Stairs".to_string(),
+                        loc,
+                        category: PoiCategory::Exit,
+                        draw_label: true,
+                    });
                 }
             } else if tgt_key.starts_with(TEMPLE_TGT_PREFIX) && tgt_key.ends_with(":1-y:1") {
                 for (idx, &loc) in locs.iter().enumerate() {
-                    pois.push((format!("temple|{tgt_key}|{idx}"), "Vaal Ruins".to_string(), loc));
+                    pois.push(PoiTarget {
+                        key: format!("temple|{tgt_key}|{idx}"),
+                        label: "Vaal Ruins".to_string(),
+                        loc,
+                        category: PoiCategory::Mechanic,
+                        draw_label: true,
+                    });
                 }
             } else if tgt_key.starts_with(RUNESTONE_TGT_PREFIX) && tgt_key.ends_with(":1-y:1") {
                 for (idx, &loc) in locs.iter().enumerate() {
-                    pois.push((format!("rune|{tgt_key}|{idx}"), "Runes".to_string(), loc));
+                    pois.push(PoiTarget {
+                        key: format!("rune|{tgt_key}|{idx}"),
+                        label: "Runes".to_string(),
+                        loc,
+                        category: PoiCategory::Mechanic,
+                        draw_label: true,
+                    });
                 }
             }
         }
 
-        // Throttled A* path recomputation for POIs
-        if cfg.show_poi_paths && !pois.is_empty() && self.last_path_compute.elapsed().as_millis() >= 250 {
+        // Add live entity route targets (mini-bosses, quest items/objects, strongboxes, valuable drops, mechanics)
+        if cfg.show_poi_paths {
+            let mut seen_ent_ids = HashSet::new();
+            for ent in snap.entities.iter().chain(snap.far_entities.iter()) {
+                if !seen_ent_ids.insert(ent.id) {
+                    continue;
+                }
+                let cat_opt = match &ent.kind {
+                    EntityKind::Monster
+                        if !ent.is_dead && !ent.is_friendly && ent.rarity == Rarity::Unique =>
+                    {
+                        Some(PoiCategory::Boss)
+                    }
+                    EntityKind::BossCheckpoint => Some(PoiCategory::Boss),
+                    EntityKind::Quest if !ent.is_opened_or_used => Some(PoiCategory::SideQuest),
+                    EntityKind::Chest { strongbox: true } if !ent.is_opened_or_used => {
+                        Some(PoiCategory::Stash)
+                    }
+                    EntityKind::Chest { strongbox: false }
+                        if !ent.is_opened_or_used
+                            && matches!(ent.rarity, Rarity::Rare | Rarity::Unique) =>
+                    {
+                        Some(PoiCategory::Stash)
+                    }
+                    EntityKind::WorldItem { is_quest, is_unique } => {
+                        if *is_quest {
+                            Some(PoiCategory::SideQuest)
+                        } else if *is_unique {
+                            Some(PoiCategory::ValuableItem)
+                        } else {
+                            None
+                        }
+                    }
+                    EntityKind::Shrine if !ent.is_opened_or_used => Some(PoiCategory::Mechanic),
+                    EntityKind::Breach
+                    | EntityKind::Delirium
+                    | EntityKind::Ritual
+                    | EntityKind::Expedition
+                    | EntityKind::Abyss => Some(PoiCategory::Mechanic),
+                    _ => None,
+                };
+                if let Some(cat) = cat_opt {
+                    if cat.route_enabled(cfg) {
+                        pois.push(PoiTarget {
+                            key: format!("ent|{}", ent.id),
+                            label: ent.label.clone(),
+                            loc: ent.grid_pos,
+                            category: cat,
+                            draw_label: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Throttled A* path recomputation for enabled POI categories
+        if cfg.show_poi_paths && !pois.is_empty() && self.last_path_compute.elapsed().as_millis() >= 300 {
             self.last_path_compute = Instant::now();
             self.cached_poi_paths.clear();
-            for (k, _, loc) in &pois {
-                if snap.player_grid.distance(*loc) > 15.0 {
-                    if let Some(path) = find_path(terrain, snap.player_grid, *loc) {
-                        self.cached_poi_paths.insert(k.clone(), path);
-                    }
+            let mut route_candidates: Vec<(f32, &PoiTarget)> = pois
+                .iter()
+                .filter(|p| p.category.route_enabled(cfg))
+                .map(|p| (snap.player_grid.distance(p.loc), p))
+                .filter(|(d, _)| *d > 15.0)
+                .collect();
+            route_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, poi) in route_candidates.into_iter().take(16) {
+                if let Some(path) = find_path(terrain, snap.player_grid, poi.loc) {
+                    self.cached_poi_paths.insert(poi.key.clone(), path);
                 }
             }
         }
@@ -220,7 +389,7 @@ impl RadarState {
         snap: &GameSnapshot,
         terrain: &TerrainData,
         cfg: &RadarConfig,
-        pois: &[(String, String, GVec2)],
+        pois: &[PoiTarget],
         proj: MapProjection,
         clip_rect: Rect,
     ) {
@@ -263,16 +432,17 @@ impl RadarState {
         // 2. POIs + paths
         if cfg.show_poi_labels || cfg.show_poi_paths || cfg.show_straight_line {
             let p_screen = Pos2::new(proj.center.x, proj.center.y);
-            for (idx, (key, label, loc)) in pois.iter().enumerate() {
+            for poi in pois {
+                let loc = poi.loc;
                 let th = terrain.height_at(loc.x as usize, loc.y as usize);
-                let sp = proj.grid_delta_to_screen(*loc - ppos, -ph + th);
+                let sp = proj.grid_delta_to_screen(loc - ppos, -ph + th);
                 let pos = Pos2::new(sp.x, sp.y);
 
                 let line_alpha = (cfg.poi_line_opacity.clamp(0.05, 1.0) * 255.0).round() as u8;
                 let straight_alpha = ((cfg.poi_line_opacity.clamp(0.05, 1.0) * 0.8) * 255.0).round() as u8;
 
-                if cfg.show_straight_line && ppos.distance(*loc) > 12.0 {
-                    let clear = is_line_clear(terrain, ppos, *loc);
+                if cfg.show_straight_line && poi.category.route_enabled(cfg) && ppos.distance(loc) > 12.0 {
+                    let clear = is_line_clear(terrain, ppos, loc);
                     let col = if clear {
                         Color32::from_rgba_unmultiplied(60, 255, 100, straight_alpha)
                     } else {
@@ -281,16 +451,11 @@ impl RadarState {
                     painter.line_segment([p_screen, pos], Stroke::new(1.0_f32, col));
                 }
 
-                if cfg.show_poi_paths {
-                    if let Some(path) = self.cached_poi_paths.get(key) {
+                if cfg.show_poi_paths && poi.category.route_enabled(cfg) {
+                    if let Some(path) = self.cached_poi_paths.get(&poi.key) {
                         if path.len() >= 2 {
-                            let palette = [
-                                Color32::from_rgba_unmultiplied(0, 225, 255, line_alpha),
-                                Color32::from_rgba_unmultiplied(255, 210, 0, line_alpha),
-                                Color32::from_rgba_unmultiplied(255, 105, 180, line_alpha),
-                                Color32::from_rgba_unmultiplied(80, 255, 140, line_alpha),
-                            ];
-                            let col = palette[idx % palette.len()];
+                            let col = poi.category.route_color(line_alpha);
+                            let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, (line_alpha as f32 * 0.55) as u8);
                             let pts: Vec<Pos2> = path
                                 .iter()
                                 .map(|pt| {
@@ -299,31 +464,30 @@ impl RadarState {
                                     Pos2::new(s.x, s.y)
                                 })
                                 .collect();
-                            painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, col)));
+                            painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.4_f32, shadow)));
+                            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, col)));
                         }
                     }
                 }
 
-                if cfg.show_poi_labels && clip_rect.contains(pos) {
-                    let is_boss_poi = key.starts_with("boss|")
-                        || label.eq_ignore_ascii_case("BOSS")
-                        || label.to_ascii_lowercase().contains("boss");
+                if cfg.show_poi_labels && poi.draw_label && clip_rect.contains(pos) {
+                    let is_boss_poi = poi.category == PoiCategory::Boss;
                     if is_boss_poi {
                         draw_skull(painter, pos, 8.5, Color32::from_rgb(255, 130, 35));
                         painter.text(
                             pos - Vec2::new(0.0, 10.0),
                             egui::Align2::CENTER_BOTTOM,
-                            label,
+                            &poi.label,
                             FontId::proportional(11.5),
                             Color32::from_rgb(255, 165, 60),
                         );
                     } else {
-                        let bg = Rect::from_center_size(pos, Vec2::new((label.len() as f32 * 7.2) + 8.0, 16.0));
+                        let bg = Rect::from_center_size(pos, Vec2::new((poi.label.len() as f32 * 7.2) + 8.0, 16.0));
                         painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(10, 12, 18, 200));
                         painter.text(
                             pos,
                             egui::Align2::CENTER_CENTER,
-                            label,
+                            &poi.label,
                             FontId::proportional(12.0),
                             Color32::from_rgb(255, 220, 90),
                         );
@@ -429,6 +593,9 @@ impl RadarState {
                     if *is_quest && !cfg.show_quests {
                         continue;
                     }
+                    if !*is_quest && !*is_unique {
+                        continue;
+                    }
                     let col = if *is_quest {
                         Color32::from_rgb(70, 255, 115)
                     } else {
@@ -436,11 +603,12 @@ impl RadarState {
                     };
                     painter.circle_filled(pos, 5.0, col);
                     painter.circle_stroke(pos, 5.0, Stroke::new(1.2_f32, Color32::BLACK));
-                    let prefix = if *is_quest { "[Q] " } else if *is_unique { "[U] " } else { "" };
+                    let prefix = if *is_quest { "[Q] " } else { "[U] " };
+                    let text = format!("{prefix}{}", ent.label);
                     painter.text(
                         pos - Vec2::new(0.0, 8.0),
                         egui::Align2::CENTER_BOTTOM,
-                        format!("{prefix}{}", ent.label),
+                        text,
                         FontId::proportional(11.0),
                         col,
                     );

@@ -1,3 +1,4 @@
+mod audio;
 mod config;
 mod features;
 mod game;
@@ -14,6 +15,15 @@ use std::sync::Arc;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut reader = GameReader::new();
+
+    if args.iter().any(|a| a == "--test-sound") {
+        println!("Testing NeonDing playback from poe2-helper (pid={})...", std::process::id());
+        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|e| format!("ERR:{e}"));
+        println!("XDG_RUNTIME_DIR={xdg}");
+        audio::play_sound_async(config::SoundPreset::SoftGlass, "", 0.8);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "--probe") {
         println!("Probing PathOfExile.exe memory...");
@@ -42,7 +52,32 @@ fn main() -> Result<()> {
             snap.player_grid.y
         );
         println!("Flask charges: {:?}, active: {:?}", snap.flask_charges, snap.flask_active);
-        println!("Entities parsed: {}, Buffs: {}", snap.entities.len(), snap.player_buffs.len());
+        println!(
+            "Entities parsed: {}, Buffs: {}, Skills: {}",
+            snap.entities.len(),
+            snap.player_buffs.len(),
+            snap.player_skills.len()
+        );
+        for b in &snap.player_buffs {
+            println!(
+                "  Buff:  {:35} type=0x{:02X} charges={} stage={} time={:.1}/{:.1}",
+                b.name, b.buff_type, b.charges, b.raw_stage, b.time_left, b.total_time
+            );
+        }
+        for sk in &snap.player_skills {
+            println!(
+                "  Skill: {:35} key=0x{:08X} active_cd={} uses={} cd_ms={} usable={}",
+                sk.name, sk.skill_key, sk.active_cooldowns, sk.total_uses, sk.total_cooldown_ms, sk.is_usable
+            );
+        }
+        if snap.player_actor_addr != 0 {
+            if let Some(ref mem) = reader.mem {
+                if let Ok(abuf) = mem.read_bytes(snap.player_actor_addr, 0xB80) {
+                    let cd_vec = memory::types::read_val::<memory::types::StdVector>(&abuf, memory::offsets::ACTOR_COOLDOWNS_VEC).unwrap_or_default();
+                    println!("Actor=0x{:X} CooldownsVec: first=0x{:X} last=0x{:X} bytes={:?} count(0x50)={}", snap.player_actor_addr, cd_vec.first, cd_vec.last, cd_vec.len_bytes(), cd_vec.count(memory::offsets::SKILL_CD_STRUCT_SIZE));
+                }
+            }
+        }
         println!(
             "UI: any_large_panel_open={} world_map_visible={} LargeMap(vis={}, pos=({:.1},{:.1}), size=({:.1},{:.1}), shift=({:.1},{:.1}), def=({:.1},{:.1}), zoom={:.3}) MiniMap(vis={}, pos=({:.1},{:.1}), size=({:.1},{:.1}), zoom={:.3})",
             snap.any_large_panel_open,
