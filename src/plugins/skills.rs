@@ -1,5 +1,9 @@
-use crate::audio::play_sound_async;
-use crate::config::{SkillBarLayout, SkillBarSkin, SkillDisplayMode, SkillPoolEntry, SkillsConfig};
+use crate::core::audio::{discover_local_sounds, play_sound_async};
+use crate::core::config::{
+    SkillBarLayout, SkillBarSkin, SkillDisplayMode, SkillPoolEntry, SkillSoundOverride,
+    SkillsConfig, SoundPreset,
+};
+use crate::plugins::{FrameContext, Plugin, UiContext};
 use crate::game::entity::PlayerSkillInfo;
 use crate::game::{GameSnapshot, GameStateKind};
 use egui::{Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, Vec2};
@@ -29,6 +33,7 @@ pub struct SkillBarTracker {
     tracked: HashMap<u32, TrackedSkillCd>,
     last_sound_at: HashMap<String, Instant>,
     last_area_hash: u32,
+    new_skill_name: String,
 }
 
 impl SkillBarTracker {
@@ -37,6 +42,7 @@ impl SkillBarTracker {
             tracked: HashMap::new(),
             last_sound_at: HashMap::new(),
             last_area_hash: 0,
+            new_skill_name: String::new(),
         }
     }
 
@@ -789,4 +795,365 @@ fn abbreviate_skill(name: &str) -> String {
         return caps;
     }
     clean.chars().take(7).collect()
+}
+
+impl Plugin for SkillBarTracker {
+    fn id(&self) -> &'static str {
+        "skills"
+    }
+
+    fn name(&self) -> &'static str {
+        "Skills & Sounds"
+    }
+
+    fn on_frame(&mut self, frame: &mut FrameContext<'_>) {
+        if frame.town_ok || frame.menu_open {
+            self.update_and_draw(
+                frame.ctx,
+                frame.painter,
+                frame.snap,
+                &mut frame.cfg.skills,
+                frame.menu_open,
+                frame.screen_rect,
+            );
+        }
+    }
+
+    fn on_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &mut UiContext<'_>) {
+        let s = &mut ctx.cfg.skills;
+        let snap = ctx.snap;
+        let local_sounds = &mut *ctx.local_sounds;
+
+        ui.checkbox(
+            &mut s.enabled,
+            "Enable Movable Skill Cooldown Bar (drag & +/- right on screen while menu open)",
+        );
+        ui.checkbox(
+            &mut s.auto_add_to_pool,
+            "Auto-read skills from PoE 2 bar/Actor -> add to Settings Pool",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Bar Mode:");
+            egui::ComboBox::from_id_salt("skill_display_mode")
+                .selected_text(s.display_mode.label())
+                .show_ui(ui, |ui| {
+                    for m in SkillDisplayMode::ALL {
+                        ui.selectable_value(&mut s.display_mode, m, m.label());
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Max Visible Slots (0 = All):");
+            if ui.button("-").clicked() {
+                let active_cnt = s.skill_pool.iter().filter(|e| e.show_on_bar).count().max(1);
+                let cur = if s.max_visible_skills == 0 {
+                    active_cnt
+                } else {
+                    s.max_visible_skills
+                };
+                s.max_visible_skills = cur.saturating_sub(1).max(1);
+            }
+            ui.add(egui::Slider::new(&mut s.max_visible_skills, 0..=16).text("slots"));
+            if ui.button("+").clicked() {
+                if s.max_visible_skills > 0 {
+                    s.max_visible_skills = (s.max_visible_skills + 1).min(16);
+                }
+            }
+            if s.max_visible_skills > 0 && ui.button("All").clicked() {
+                s.max_visible_skills = 0;
+            }
+        });
+
+        ui.separator();
+        ui.label("Appearance & Skin:");
+        ui.horizontal_wrapped(|ui| {
+            for skin in SkillBarSkin::ALL {
+                if ui
+                    .selectable_label(s.skin == skin, skin.label())
+                    .clicked()
+                {
+                    s.skin = skin;
+                    match skin {
+                        SkillBarSkin::HorizontalBars => {
+                            s.layout = SkillBarLayout::Vertical;
+                            s.bar_width = 175.0;
+                            s.bar_height = 26.0;
+                            s.bar_thickness = 3.5;
+                        }
+                        SkillBarSkin::VerticalBars => {
+                            s.layout = SkillBarLayout::Horizontal;
+                            s.bar_width = 36.0;
+                            s.bar_height = 110.0;
+                            s.bar_thickness = 3.5;
+                        }
+                        SkillBarSkin::MinimalLine => {
+                            s.layout = SkillBarLayout::Vertical;
+                            s.bar_width = 155.0;
+                            s.bar_height = 24.0;
+                            s.bar_thickness = 4.0;
+                        }
+                        SkillBarSkin::GlassPill
+                        | SkillBarSkin::ModernTiles
+                        | SkillBarSkin::NeonGlow => {
+                            s.layout = SkillBarLayout::Horizontal;
+                            s.bar_width = 58.0;
+                            s.bar_height = 54.0;
+                            s.bar_thickness = 3.0;
+                        }
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Orientation:");
+            for lay in SkillBarLayout::ALL {
+                ui.selectable_value(&mut s.layout, lay, lay.label());
+            }
+        });
+        ui.add(egui::Slider::new(&mut s.bar_width, 22.0..=300.0).text("Width (px)"));
+        ui.add(egui::Slider::new(&mut s.bar_height, 14.0..=180.0).text("Height (px)"));
+        ui.add(
+            egui::Slider::new(&mut s.bar_thickness, 1.0..=18.0)
+                .text("Line / Border Thickness (px)"),
+        );
+        ui.add(egui::Slider::new(&mut s.item_spacing, 2.0..=28.0).text("Spacing (px)"));
+        ui.add(egui::Slider::new(&mut s.bg_opacity, 0.0..=1.0).text("Background Opacity"));
+        ui.add(egui::Slider::new(&mut s.pos_x_pct, 0.05..=0.95).text("Bar X (% screen)"));
+        ui.add(egui::Slider::new(&mut s.pos_y_pct, 0.05..=0.95).text("Bar Y (% screen)"));
+        ui.separator();
+
+        ui.checkbox(
+            &mut s.sound_enabled,
+            "Play Sound When Skill Cooldown Finishes",
+        );
+        ui.add(
+            egui::Slider::new(&mut s.sound_volume, 0.0..=1.5)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .text("Cooldown Sound Volume"),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Default Ready Sound:");
+            egui::ComboBox::from_id_salt("default_skill_sound")
+                .selected_text(s.default_sound.label())
+                .show_ui(ui, |ui| {
+                    for p in SoundPreset::ALL {
+                        ui.selectable_value(&mut s.default_sound, p, p.label());
+                    }
+                });
+            if ui.button("Test").clicked() {
+                play_sound_async(s.default_sound, &s.custom_sound_path, s.sound_volume);
+            }
+        });
+
+        if s.default_sound == SoundPreset::CustomFile {
+            ui.horizontal(|ui| {
+                ui.label("Custom .mp3/.wav:");
+                ui.text_edit_singleline(&mut s.custom_sound_path);
+                if ui.button("Rescan").clicked() {
+                    *local_sounds = discover_local_sounds();
+                }
+            });
+            if !local_sounds.is_empty() {
+                egui::ComboBox::from_id_salt("pick_local_sound_default")
+                    .selected_text("Pick from PoE2 / System Sounds...")
+                    .show_ui(ui, |ui| {
+                        for p in local_sounds.iter() {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("sound");
+                            if ui.selectable_label(false, fname).clicked() {
+                                s.custom_sound_path = p.to_string_lossy().into_owned();
+                                play_sound_async(
+                                    SoundPreset::CustomFile,
+                                    &s.custom_sound_path,
+                                    s.sound_volume,
+                                );
+                            }
+                        }
+                    });
+            }
+        }
+
+        ui.separator();
+        let on_bar_cnt = s.skill_pool.iter().filter(|e| e.show_on_bar).count();
+        ui.label(format!(
+            "Skill Pool ({} saved, {} on bar | {} live in memory):",
+            s.skill_pool.len(),
+            on_bar_cnt,
+            snap.player_skills.len()
+        ));
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Sync Live Skills Now").clicked() {
+                for sk in &snap.player_skills {
+                    if let Some(ex) = s
+                        .skill_pool
+                        .iter_mut()
+                        .find(|e| e.name.eq_ignore_ascii_case(&sk.name))
+                    {
+                        ex.last_cooldown_ms = sk.total_cooldown_ms;
+                        ex.last_total_uses = sk.total_uses;
+                    } else {
+                        s.skill_pool.push(SkillPoolEntry {
+                            name: sk.name.clone(),
+                            show_on_bar: sk.total_cooldown_ms > 0 || sk.active_cooldowns > 0,
+                            last_cooldown_ms: sk.total_cooldown_ms,
+                            last_total_uses: sk.total_uses,
+                        });
+                    }
+                }
+            }
+            if ui.button("Enable Only CD").clicked() {
+                for e in &mut s.skill_pool {
+                    e.show_on_bar = e.last_cooldown_ms > 0;
+                }
+            }
+            if ui.button("Enable All").clicked() {
+                for e in &mut s.skill_pool {
+                    e.show_on_bar = true;
+                }
+            }
+            if ui.button("Disable All").clicked() {
+                for e in &mut s.skill_pool {
+                    e.show_on_bar = false;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Add Skill Manually:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_skill_name)
+                    .desired_width(180.0)
+                    .hint_text("Exact skill name..."),
+            );
+            if ui.button("+ Add").clicked() {
+                let trimmed = self.new_skill_name.trim().to_string();
+                if !trimmed.is_empty()
+                    && !s
+                        .skill_pool
+                        .iter()
+                        .any(|e| e.name.eq_ignore_ascii_case(&trimmed))
+                {
+                    s.skill_pool.push(SkillPoolEntry {
+                        name: trimmed,
+                        show_on_bar: true,
+                        last_cooldown_ms: 0,
+                        last_total_uses: 1,
+                    });
+                    self.new_skill_name.clear();
+                }
+            }
+        });
+
+        let mut swap_action: Option<(usize, usize)> = None;
+        let mut remove_idx: Option<usize> = None;
+        let pool_len = s.skill_pool.len();
+
+        for idx in 0..pool_len {
+            let sk_name = s.skill_pool[idx].name.clone();
+            let live = snap
+                .player_skills
+                .iter()
+                .find(|sk| sk.name.eq_ignore_ascii_case(&sk_name));
+
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.skill_pool[idx].show_on_bar, "Bar");
+
+                    if idx > 0 && ui.small_button("^").clicked() {
+                        swap_action = Some((idx, idx - 1));
+                    }
+                    if idx + 1 < pool_len && ui.small_button("v").clicked() {
+                        swap_action = Some((idx, idx + 1));
+                    }
+
+                    let cd_ms = live
+                        .map(|l| l.total_cooldown_ms)
+                        .unwrap_or(s.skill_pool[idx].last_cooldown_ms);
+                    let uses = live
+                        .map(|l| l.total_uses)
+                        .unwrap_or(s.skill_pool[idx].last_total_uses.max(1));
+                    let status = if live.is_some() {
+                        if cd_ms > 0 {
+                            format!("CD {:.1}s, uses {}", cd_ms as f32 / 1000.0, uses)
+                        } else {
+                            "Live, no CD".to_string()
+                        }
+                    } else {
+                        "Saved (offline)".to_string()
+                    };
+                    ui.label(format!("{sk_name} ({status})"));
+
+                    let has_override = s.per_skill_sounds.contains_key(&sk_name);
+                    if has_override {
+                        if ui.button("Default Sound").clicked() {
+                            s.per_skill_sounds.remove(&sk_name);
+                        }
+                    } else if ui.button("Custom Sound").clicked() {
+                        s.per_skill_sounds.insert(
+                            sk_name.clone(),
+                            SkillSoundOverride {
+                                preset: SoundPreset::IosNote,
+                                custom_path: s.custom_sound_path.clone(),
+                            },
+                        );
+                    }
+                    if ui.small_button("X").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+
+                if let Some(ov) = s.per_skill_sounds.get_mut(&sk_name) {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(format!("sk_snd_{idx}_{sk_name}"))
+                            .selected_text(ov.preset.label())
+                            .show_ui(ui, |ui| {
+                                for p in SoundPreset::ALL {
+                                    ui.selectable_value(&mut ov.preset, p, p.label());
+                                }
+                            });
+                        if ui.button("Test").clicked() {
+                            play_sound_async(ov.preset, &ov.custom_path, s.sound_volume);
+                        }
+                    });
+                    if ov.preset == SoundPreset::CustomFile {
+                        ui.horizontal(|ui| {
+                            ui.label("File:");
+                            ui.text_edit_singleline(&mut ov.custom_path);
+                        });
+                        if !local_sounds.is_empty() {
+                            egui::ComboBox::from_id_salt(format!("sk_pick_{idx}_{sk_name}"))
+                                .selected_text("Pick .mp3/.wav...")
+                                .show_ui(ui, |ui| {
+                                    for p in local_sounds.iter() {
+                                        let fname = p
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("sound");
+                                        if ui.selectable_label(false, fname).clicked() {
+                                            ov.custom_path = p.to_string_lossy().into_owned();
+                                            play_sound_async(
+                                                SoundPreset::CustomFile,
+                                                &ov.custom_path,
+                                                s.sound_volume,
+                                            );
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some((a, b)) = swap_action {
+            s.skill_pool.swap(a, b);
+        }
+        if let Some(idx) = remove_idx {
+            s.skill_pool.remove(idx);
+        }
+    }
 }

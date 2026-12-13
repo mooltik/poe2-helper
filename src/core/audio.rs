@@ -1,4 +1,4 @@
-use crate::config::SoundPreset;
+use crate::core::config::SoundPreset;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};

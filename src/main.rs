@@ -1,13 +1,11 @@
-mod audio;
-mod config;
-mod features;
+mod core;
 mod game;
-mod input;
 mod memory;
 mod overlay;
+mod plugins;
 
 use anyhow::Result;
-use config::AppConfig;
+use core::config::AppConfig;
 use game::GameReader;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -20,7 +18,7 @@ fn main() -> Result<()> {
         println!("Testing NeonDing playback from poe2-helper (pid={})...", std::process::id());
         let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|e| format!("ERR:{e}"));
         println!("XDG_RUNTIME_DIR={xdg}");
-        audio::play_sound_async(config::SoundPreset::SoftGlass, "", 0.8);
+        core::audio::play_sound_async(core::config::SoundPreset::SoftGlass, "", 0.8);
         std::thread::sleep(std::time::Duration::from_millis(1200));
         return Ok(());
     }
@@ -105,7 +103,7 @@ fn main() -> Result<()> {
 
     let cfg = AppConfig::load();
     let menu_open = Arc::new(AtomicBool::new(false));
-    input::spawn_hotkey_listener(Arc::clone(&menu_open), cfg.toggle_menu_key.clone());
+    core::input::spawn_hotkey_listener(Arc::clone(&menu_open), cfg.toggle_menu_key.clone());
 
     overlay::run_overlay(cfg, menu_open, reader)
 }

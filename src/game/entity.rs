@@ -129,6 +129,7 @@ pub struct EntitySnapshot {
     pub is_dead: bool,
     pub is_hidden: bool,
     pub is_opened_or_used: bool,
+    #[allow(dead_code)]
     pub is_targetable: bool,
 }
 

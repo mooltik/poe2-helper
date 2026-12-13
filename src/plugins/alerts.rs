@@ -1,5 +1,6 @@
-use crate::audio::play_sound_async;
-use crate::config::{AlertsConfig, SkillBarLayout, SkillBarSkin};
+use crate::core::audio::{discover_local_sounds, play_sound_async};
+use crate::core::config::{AlertsConfig, SkillBarLayout, SkillBarSkin, SoundPreset};
+use crate::plugins::{FrameContext, Plugin, UiContext};
 use crate::game::entity::{EntityKind, Rarity};
 use crate::game::world::world_to_screen;
 use crate::game::{GameSnapshot, GameStateKind};
@@ -693,5 +694,184 @@ fn draw_debuff_item(
                 Color32::from_rgb(255, 210, 125),
             );
         }
+    }
+}
+
+pub struct AlertsPlugin;
+
+impl AlertsPlugin {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Plugin for AlertsPlugin {
+    fn id(&self) -> &'static str {
+        "alerts"
+    }
+
+    fn name(&self) -> &'static str {
+        "HUD & Debuffs"
+    }
+
+    fn on_frame(&mut self, frame: &mut FrameContext<'_>) {
+        draw_alerts_and_hud(
+            frame.ctx,
+            frame.painter,
+            frame.snap,
+            &mut frame.cfg.alerts,
+            frame.menu_open,
+            &frame.cfg.toggle_menu_key,
+            frame.screen_rect,
+            frame.town_ok,
+        );
+    }
+
+    fn on_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &mut UiContext<'_>) {
+        let cfg = &mut *ctx.cfg;
+        let local_sounds = &mut *ctx.local_sounds;
+        let a = &mut cfg.alerts;
+        ui.checkbox(&mut a.show_hud_panel, "Show Top-Left Status HUD");
+        ui.checkbox(&mut a.show_buffs_hud, "Show Active Buffs in HUD");
+        ui.checkbox(&mut a.alert_rare_unique_nearby, "Show Nearby Rare/Unique Count");
+        ui.checkbox(
+            &mut a.show_zone_mechanics,
+            "Show Zone Mechanics Summary (Boss/Breach/Ritual/Strongbox)",
+        );
+        ui.checkbox(
+            &mut a.show_world_threat_lines,
+            "Draw World Threat Lines to Nearby Rare/Unique",
+        );
+        ui.separator();
+
+        ui.checkbox(
+            &mut a.show_center_debuffs,
+            "Show Active Debuffs Widget (drag on screen while menu open)",
+        );
+        ui.label("Debuffs Appearance & Skin:");
+        ui.horizontal_wrapped(|ui| {
+            for skin in SkillBarSkin::ALL {
+                if ui
+                    .selectable_label(a.debuffs_skin == skin, skin.label())
+                    .clicked()
+                {
+                    a.debuffs_skin = skin;
+                    match skin {
+                        SkillBarSkin::HorizontalBars => {
+                            a.debuffs_layout = SkillBarLayout::Vertical;
+                            a.debuffs_width = 175.0;
+                            a.debuffs_height = 24.0;
+                            a.debuffs_thickness = 3.5;
+                        }
+                        SkillBarSkin::VerticalBars => {
+                            a.debuffs_layout = SkillBarLayout::Horizontal;
+                            a.debuffs_width = 38.0;
+                            a.debuffs_height = 105.0;
+                            a.debuffs_thickness = 3.5;
+                        }
+                        SkillBarSkin::MinimalLine => {
+                            a.debuffs_layout = SkillBarLayout::Vertical;
+                            a.debuffs_width = 160.0;
+                            a.debuffs_height = 22.0;
+                            a.debuffs_thickness = 4.0;
+                        }
+                        SkillBarSkin::GlassPill
+                        | SkillBarSkin::ModernTiles
+                        | SkillBarSkin::NeonGlow => {
+                            a.debuffs_layout = SkillBarLayout::Horizontal;
+                            a.debuffs_width = 62.0;
+                            a.debuffs_height = 52.0;
+                            a.debuffs_thickness = 3.0;
+                        }
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Orientation:");
+            for lay in SkillBarLayout::ALL {
+                ui.selectable_value(&mut a.debuffs_layout, lay, lay.label());
+            }
+        });
+        ui.add(egui::Slider::new(&mut a.debuffs_width, 32.0..=300.0).text("Debuffs Width (px)"));
+        ui.add(egui::Slider::new(&mut a.debuffs_height, 14.0..=180.0).text("Debuffs Height (px)"));
+        ui.add(
+            egui::Slider::new(&mut a.debuffs_thickness, 1.0..=18.0)
+                .text("Line / Border Thickness (px)"),
+        );
+        ui.add(egui::Slider::new(&mut a.debuffs_spacing, 2.0..=28.0).text("Spacing (px)"));
+        ui.add(egui::Slider::new(&mut a.debuffs_bg_opacity, 0.0..=1.0).text("Background Opacity"));
+        ui.add(egui::Slider::new(&mut a.debuffs_max_visible, 1..=12).text("Max Debuffs Shown"));
+        ui.add(
+            egui::Slider::new(&mut a.debuffs_x_offset, -600.0..=600.0)
+                .text("Debuffs X Offset from Center"),
+        );
+        ui.add(
+            egui::Slider::new(&mut a.debuffs_y_offset, -450.0..=450.0)
+                .text("Debuffs Y Offset from Center"),
+        );
+
+        ui.separator();
+        ui.checkbox(
+            &mut a.debuffs_sound_enabled,
+            "Play Alert Sound When Debuff Hits You",
+        );
+        ui.add(
+            egui::Slider::new(&mut a.debuffs_sound_volume, 0.0..=1.5)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .text("Debuff Sound Volume"),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Debuff Alert Sound:");
+            egui::ComboBox::from_id_salt("debuffs_alert_sound")
+                .selected_text(a.debuffs_sound.label())
+                .show_ui(ui, |ui| {
+                    for p in SoundPreset::ALL {
+                        ui.selectable_value(&mut a.debuffs_sound, p, p.label());
+                    }
+                });
+            if ui.button("Test").clicked() {
+                play_sound_async(
+                    a.debuffs_sound,
+                    &a.debuffs_custom_sound_path,
+                    a.debuffs_sound_volume,
+                );
+            }
+        });
+        if a.debuffs_sound == SoundPreset::CustomFile {
+            ui.horizontal(|ui| {
+                ui.label("Custom .mp3/.wav/.oga:");
+                ui.text_edit_singleline(&mut a.debuffs_custom_sound_path);
+                if ui.button("Rescan").clicked() {
+                    *local_sounds = discover_local_sounds();
+                }
+            });
+            if !local_sounds.is_empty() {
+                egui::ComboBox::from_id_salt("pick_local_sound_debuff")
+                    .selected_text("Pick from PoE2 / System Sounds...")
+                    .show_ui(ui, |ui| {
+                        for p in local_sounds.iter() {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("sound");
+                            if ui.selectable_label(false, fname).clicked() {
+                                a.debuffs_custom_sound_path = p.to_string_lossy().into_owned();
+                                play_sound_async(
+                                    SoundPreset::CustomFile,
+                                    &a.debuffs_custom_sound_path,
+                                    a.debuffs_sound_volume,
+                                );
+                            }
+                        }
+                    });
+            }
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Toggle Menu Hotkey (restart to apply):");
+            ui.text_edit_singleline(&mut cfg.toggle_menu_key);
+        });
     }
 }

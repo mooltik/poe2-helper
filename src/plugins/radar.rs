@@ -1,4 +1,5 @@
-use crate::config::RadarConfig;
+use crate::core::config::RadarConfig;
+use crate::plugins::{FrameContext, Plugin, UiContext};
 use crate::game::entity::EntityKind;
 use crate::game::entity::Rarity;
 use crate::game::terrain::{find_path, is_line_clear, TerrainData};
@@ -720,5 +721,107 @@ fn draw_skull(painter: &Painter, center: Pos2, size: f32, fill: Color32) {
             ],
             Stroke::new(1.1_f32, Color32::BLACK),
         );
+    }
+}
+
+impl Plugin for RadarState {
+    fn id(&self) -> &'static str {
+        "radar"
+    }
+
+    fn name(&self) -> &'static str {
+        "Radar"
+    }
+
+    fn on_frame(&mut self, frame: &mut FrameContext<'_>) {
+        if frame.town_ok {
+            self.draw(
+                frame.ctx,
+                frame.painter,
+                frame.snap,
+                &frame.cfg.radar,
+                frame.screen_rect,
+            );
+        }
+    }
+
+    fn on_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &mut UiContext<'_>) {
+        let cfg = &mut *ctx.cfg;
+        let r = &mut cfg.radar;
+        ui.checkbox(&mut r.enabled, "Enable Radar");
+        ui.checkbox(&mut cfg.hide_in_town_or_hideout, "Hide in Town / Hideout");
+        ui.checkbox(
+            &mut cfg.draw_only_when_focused,
+            "Draw only when PoE 2 is focused",
+        );
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut r.draw_large_map, "Large Map Overlay");
+            ui.checkbox(&mut r.draw_minimap, "MiniMap Overlay");
+            ui.checkbox(&mut r.draw_walkable_map, "Reveal Walkable Map");
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Walkable Map Color:");
+            ui.color_edit_button_srgba_unmultiplied(&mut r.walkable_color);
+        });
+
+        ui.add(egui::Slider::new(&mut r.large_map_scale_mult, 0.15..=2.0).text("LargeMap Scale"));
+        ui.add(egui::Slider::new(&mut r.large_map_x_offset, -50.0..=50.0).text("LargeMap X Offset"));
+        ui.add(egui::Slider::new(&mut r.large_map_y_offset, -50.0..=50.0).text("LargeMap Y Offset"));
+        ui.add(egui::Slider::new(&mut r.minimap_zoom_mult, 0.15..=2.0).text("MiniMap Zoom"));
+        ui.add(egui::Slider::new(&mut r.minimap_x_offset, -50.0..=50.0).text("MiniMap X Offset"));
+        ui.separator();
+
+        ui.heading("POIs & A* Routes");
+        ui.checkbox(
+            &mut r.show_poi_labels,
+            "Show Terrain POI Labels (Boss / Exits / Stairs)",
+        );
+        ui.checkbox(
+            &mut r.show_poi_paths,
+            "Show A* Corridor Routes (from you to targets)",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Route to:");
+            ui.checkbox(&mut r.route_exits, "Exits / Stairs");
+            ui.checkbox(&mut r.route_bosses, "Bosses / Mini-Bosses");
+            ui.checkbox(&mut r.route_quests, "Side Quests / Quest Items");
+            ui.checkbox(&mut r.route_stashes, "Caches / Strongboxes / Vaults");
+            ui.checkbox(&mut r.route_valuable_items, "Unique Drops");
+            ui.checkbox(&mut r.route_mechanics, "Shrines / League Mechanics");
+        });
+        ui.checkbox(
+            &mut r.show_straight_line,
+            "Show Straight Line to POIs (through walls)",
+        );
+        ui.add(egui::Slider::new(&mut r.poi_line_opacity, 0.05..=1.0).text("POI Line Brightness"));
+        ui.checkbox(
+            &mut r.show_monster_arrows,
+            "Show Directional Arrows to Nearby Rare/Unique",
+        );
+        ui.separator();
+
+        ui.checkbox(&mut r.show_monsters, "Show Monsters on Map");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut r.show_normal_monsters, "Normal");
+            ui.checkbox(&mut r.show_magic_monsters, "Magic");
+            ui.checkbox(&mut r.show_rare_monsters, "Rare");
+            ui.checkbox(&mut r.show_unique_monsters, "Unique");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut r.show_chests, "Chests/Strongboxes");
+            ui.checkbox(&mut r.show_shrines, "Shrines");
+            ui.checkbox(&mut r.show_npcs, "NPCs");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut r.show_quests, "Quest Items & Objects");
+            ui.checkbox(&mut r.show_transitions, "Area Transitions & Waypoints");
+            ui.checkbox(
+                &mut r.show_delirium_breach_ritual,
+                "Mechanics (Breach/Delirium/Ritual/Abyss)",
+            );
+        });
     }
 }

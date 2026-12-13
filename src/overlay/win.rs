@@ -1,12 +1,8 @@
 use super::ui::SettingsUiState;
-use crate::config::AppConfig;
-use crate::features::alerts::draw_alerts_and_hud;
-use crate::features::autoflask::AutoFlaskRunner;
-use crate::features::healthbars::HealthBarsState;
-use crate::features::radar::RadarState;
-use crate::features::skills::SkillBarTracker;
+use crate::core::config::AppConfig;
+use crate::core::input::WindowTracker;
 use crate::game::{GameReader, GameSnapshot};
-use crate::input::WindowTracker;
+use crate::plugins::{FrameContext, PluginManager};
 use anyhow::{anyhow, Result};
 use egui::epaint::ImageDelta;
 use egui::{ClippedPrimitive, Color32, ImageData, TextureId};
@@ -576,10 +572,7 @@ pub fn run_overlay(
     let egui_ctx = egui::Context::default();
     let mut raw_input = egui::RawInput::default();
 
-    let mut radar = RadarState::new();
-    let mut healthbars = HealthBarsState::new();
-    let mut skill_bar = SkillBarTracker::new();
-    let mut autoflask = AutoFlaskRunner::new();
+    let mut plugins = PluginManager::with_defaults();
     let mut win_tracker = WindowTracker::new();
     let mut ui_state = SettingsUiState::new();
     let mut last_snap = GameSnapshot::default();
@@ -646,7 +639,7 @@ pub fn run_overlay(
         if now.duration_since(last_poll) >= Duration::from_millis(16) {
             last_poll = now;
             last_snap = reader.poll(cur_w as f32, cur_h as f32);
-            autoflask.tick(&last_snap, &cfg.autoflask, &mut win_tracker);
+            plugins.tick_all(&last_snap, &cfg, &mut win_tracker);
         }
 
         let focused_ok =
@@ -667,38 +660,18 @@ pub fn run_overlay(
             let screen_rect = ctx.screen_rect();
             let bg = ctx.layer_painter(egui::LayerId::background());
             if focused_ok {
-                if town_ok {
-                    radar.draw(
-                        ctx,
-                        &bg,
-                        &last_snap,
-                        &cfg.radar,
-                        screen_rect,
-                    );
-                    healthbars.draw(&bg, &last_snap, &cfg.healthbars, screen_rect);
-                }
-                if town_ok || open_flag {
-                    skill_bar.update_and_draw(
-                        ctx,
-                        &bg,
-                        &last_snap,
-                        &mut cfg.skills,
-                        open_flag,
-                        screen_rect,
-                    );
-                }
-                draw_alerts_and_hud(
+                let mut frame = FrameContext {
                     ctx,
-                    &bg,
-                    &last_snap,
-                    &mut cfg.alerts,
-                    open_flag,
-                    &cfg.toggle_menu_key,
+                    painter: &bg,
+                    snap: &last_snap,
+                    cfg: &mut cfg,
                     screen_rect,
+                    menu_open: open_flag,
                     town_ok,
-                );
+                };
+                plugins.render_all(&mut frame);
             }
-            ui_state.draw(ctx, &mut cfg, &last_snap, &autoflask, &mut open_flag);
+            ui_state.draw(ctx, &mut cfg, &last_snap, &mut plugins, &mut open_flag);
         });
         if open_flag != want_menu {
             menu_open.store(open_flag, Ordering::Relaxed);

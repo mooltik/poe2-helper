@@ -80,3 +80,34 @@ Lightweight native overlay for **Path of Exile 2** written in Rust — works on 
 Grab the latest prebuilt binaries from the [Releases](https://github.com/mooltik/poe2-helper/releases) page:
 - `poe2-helper-windows-x86_64.exe` (Windows)
 - `poe2-helper-linux-x86_64` (Linux Wayland)
+
+---
+
+## Project Structure & Adding Plugins
+
+```text
+src/
+├── main.rs            # CLI entry (--probe, --test-sound, overlay launch)
+├── core/              # Shared infrastructure (config, audio, input)
+├── memory/            # Read-only process memory reader, AOB patterns & offsets
+├── game/              # PoE 2 game state, entities, terrain & A* pathfinder
+├── plugins/           # Self-contained feature plugins + PluginManager
+│   ├── mod.rs         # Plugin trait, FrameContext, UiContext, PluginManager
+│   ├── radar.rs       # Map reveal, POIs & A* corridor routing
+│   ├── healthbars.rs  # Enemy HP/ES bars & Culling Strike
+│   ├── alerts.rs      # Debuffs HUD, status panel & alerts
+│   ├── skills.rs      # Movable Skill Cooldown Bar & custom sounds
+│   ├── autoflask.rs   # Automated flask/macro triggers
+│   └── inspector.rs   # Debug inspector tab
+└── overlay/           # Thin platform shells (Wayland / Win32) & dynamic Settings UI
+    ├── mod.rs         # Platform dispatch
+    ├── linux.rs       # Wayland wlr-layer-shell + egui_glow backend
+    ├── win.rs         # Win32 UpdateLayeredWindow backend
+    └── ui.rs          # Generic Settings window iterating over PluginManager
+```
+
+To add a new module or plugin:
+1. Create `src/plugins/my_plugin.rs` implementing `Plugin` (`id`, `name`, `on_tick`, `on_frame`, `on_settings_ui`).
+2. Register `Box::new(my_plugin::MyPlugin::new())` in `PluginManager::with_defaults()` inside `src/plugins/mod.rs`.
+
+No edits to `overlay/linux.rs`, `overlay/win.rs`, or `overlay/ui.rs` are needed.

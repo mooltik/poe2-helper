@@ -1,4 +1,5 @@
-use crate::config::HealthBarsConfig;
+use crate::core::config::HealthBarsConfig;
+use crate::plugins::{FrameContext, Plugin, UiContext};
 use crate::game::entity::{EntityKind, Rarity};
 use crate::game::world::world_to_screen;
 use crate::game::{GameSnapshot, GameStateKind};
@@ -176,5 +177,51 @@ fn format_hp(v: i32) -> String {
         format!("{:.1}K", v as f32 / 1_000.0)
     } else {
         v.to_string()
+    }
+}
+
+impl Plugin for HealthBarsState {
+    fn id(&self) -> &'static str {
+        "healthbars"
+    }
+
+    fn name(&self) -> &'static str {
+        "HealthBars"
+    }
+
+    fn on_frame(&mut self, frame: &mut FrameContext<'_>) {
+        if frame.town_ok {
+            self.draw(
+                frame.painter,
+                frame.snap,
+                &frame.cfg.healthbars,
+                frame.screen_rect,
+            );
+        }
+    }
+
+    fn on_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &mut UiContext<'_>) {
+        let h = &mut ctx.cfg.healthbars;
+        ui.checkbox(&mut h.enabled, "Enable HealthBars");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut h.show_normal, "Normal");
+            ui.checkbox(&mut h.show_magic, "Magic");
+            ui.checkbox(&mut h.show_rare, "Rare");
+            ui.checkbox(&mut h.show_unique, "Unique");
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut h.show_self, "Self Player");
+            ui.checkbox(&mut h.show_friendly, "Friendly/Minions/Party");
+            ui.checkbox(&mut h.show_hp_text, "Show HP Text");
+            ui.checkbox(&mut h.show_es_overlay, "Show ES Bar");
+        });
+        ui.add(egui::Slider::new(&mut h.bar_width, 40.0..=160.0).text("Bar Width"));
+        ui.add(egui::Slider::new(&mut h.bar_height, 4.0..=20.0).text("Bar Height"));
+        ui.separator();
+        ui.label("Culling Strike Highlight (% HP):");
+        ui.add(egui::Slider::new(&mut h.cull_normal_pct, 0..=30).text("Normal %"));
+        ui.add(egui::Slider::new(&mut h.cull_magic_pct, 0..=30).text("Magic %"));
+        ui.add(egui::Slider::new(&mut h.cull_rare_pct, 0..=30).text("Rare %"));
+        ui.add(egui::Slider::new(&mut h.cull_unique_pct, 0..=30).text("Unique %"));
     }
 }

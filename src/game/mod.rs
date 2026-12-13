@@ -63,6 +63,7 @@ impl GameStateKind {
 #[derive(Debug, Clone)]
 pub struct ResolvedStaticOffsets {
     pub game_states_ptr_addr: u64,
+    #[allow(dead_code)]
     pub area_change_counter_addr: u64,
     pub game_cull_size_addr: u64,
     pub rot_selector: Vec<u8>,

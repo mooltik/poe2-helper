@@ -396,6 +396,7 @@ impl ProcessMemory {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn read_bucket<T: Pod>(&self, bucket: StdBucket, max_elems: usize) -> Vec<T> {
         if bucket.capacity <= 0 {
             return Vec::new();
