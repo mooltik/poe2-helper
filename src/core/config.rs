@@ -37,7 +37,10 @@ pub struct RadarConfig {
     pub minimap_zoom_mult: f32,
     pub minimap_x_offset: f32,
     pub show_poi_labels: bool,
+    #[serde(default = "default_true")]
     pub show_poi_paths: bool,
+    #[serde(default = "default_true")]
+    pub hide_reached_paths: bool,
     pub show_straight_line: bool,
     #[serde(default = "default_true")]
     pub route_exits: bool,
@@ -414,6 +417,7 @@ impl Default for AppConfig {
                 minimap_x_offset: 0.0,
                 show_poi_labels: true,
                 show_poi_paths: true,
+                hide_reached_paths: true,
                 show_straight_line: false,
                 route_exits: true,
                 route_bosses: true,

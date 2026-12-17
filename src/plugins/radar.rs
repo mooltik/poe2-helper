@@ -8,7 +8,19 @@ use crate::game::{GameSnapshot, GameStateKind};
 use egui::{Color32, ColorImage, FontId, Mesh, Painter, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
 use glam::Vec2 as GVec2;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+const POI_REACHED_DIST: f32 = 38.0;
+const WAYPOINT_REACHED_DIST: f32 = 16.0;
+const OFF_PATH_DIST: f32 = 22.0;
+const GOAL_MOVED_DIST: f32 = 6.0;
+const PLAYER_MOVED_REPLAN_DIST: f32 = 24.0;
+const ROUTE_STALE_SECS: f32 = 2.5;
+const MIN_REPLAN_SPACING_MS: u128 = 300;
+const MAX_ROUTED_POIS: usize = 16;
 
 const IMPORTANT_TGTS_JSON: &str = include_str!("../../assets/important_tgt_files.txt");
 const BOSS_TGTS_JSON: &str = include_str!("../../assets/boss_arena_tgt_files.txt");
@@ -156,14 +168,233 @@ impl PoiDatabase {
     }
 }
 
+#[derive(Clone)]
+struct TrackedRoute {
+    waypoints: Vec<GVec2>,
+    cursor: usize,
+    planned_start: GVec2,
+    planned_goal: GVec2,
+    planned_at: Instant,
+}
+
+fn point_to_segment_dist(p: GVec2, a: GVec2, b: GVec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-4 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+impl TrackedRoute {
+    fn new(waypoints: Vec<GVec2>, planned_start: GVec2, planned_goal: GVec2) -> Self {
+        let mut r = Self {
+            waypoints,
+            cursor: 1,
+            planned_start,
+            planned_goal,
+            planned_at: Instant::now(),
+        };
+        if r.waypoints.len() <= 1 {
+            r.cursor = 0;
+        }
+        r
+    }
+
+    fn advance_cursor(&mut self, ppos: GVec2) {
+        let len = self.waypoints.len();
+        if len < 2 {
+            self.cursor = 0;
+            return;
+        }
+        self.cursor = self.cursor.clamp(1, len - 1);
+
+        // If the player cut across a corner or moved ahead along the path, jump cursor to
+        // the furthest waypoint within a forward lookahead window that is either reached or
+        // directly past the player's closest segment projection.
+        let look_end = (self.cursor + 12).min(len);
+        let mut best_seg_start = self.cursor - 1;
+        let mut best_dist = f32::MAX;
+        for i in (self.cursor - 1)..(look_end - 1) {
+            let d = point_to_segment_dist(ppos, self.waypoints[i], self.waypoints[i + 1]);
+            if d <= best_dist {
+                best_dist = d;
+                best_seg_start = i;
+            }
+        }
+        if best_seg_start + 1 > self.cursor {
+            self.cursor = best_seg_start + 1;
+        }
+
+        while self.cursor < len - 1 && ppos.distance(self.waypoints[self.cursor]) <= WAYPOINT_REACHED_DIST {
+            self.cursor += 1;
+        }
+    }
+
+    fn min_distance_to_remaining(&self, ppos: GVec2) -> f32 {
+        let len = self.waypoints.len();
+        if len < 2 {
+            return f32::MAX;
+        }
+        let start = self.cursor.saturating_sub(1).min(len - 2);
+        let end = (start + 10).min(len - 1);
+        let mut min_d = f32::MAX;
+        for i in start..end {
+            let d = point_to_segment_dist(ppos, self.waypoints[i], self.waypoints[i + 1]);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+        min_d
+    }
+
+    fn should_replan(&self, ppos: GVec2, goal: GVec2) -> bool {
+        if self.waypoints.len() < 2 {
+            return true;
+        }
+        if goal.distance(self.planned_goal) > GOAL_MOVED_DIST {
+            return true;
+        }
+        if self.min_distance_to_remaining(ppos) > OFF_PATH_DIST {
+            return true;
+        }
+        let elapsed = self.planned_at.elapsed().as_secs_f32();
+        if ppos.distance(self.planned_start) > PLAYER_MOVED_REPLAN_DIST && elapsed >= 1.2 {
+            return true;
+        }
+        elapsed >= ROUTE_STALE_SECS
+    }
+}
+
+struct RouteJob {
+    area_hash: u32,
+    generation: u64,
+    terrain: Arc<TerrainData>,
+    start: GVec2,
+    targets: Vec<(String, GVec2)>,
+}
+
+struct RouteBatchResult {
+    area_hash: u32,
+    generation: u64,
+    start: GVec2,
+    paths: Vec<(String, GVec2, Option<Vec<GVec2>>)>,
+}
+
+struct RouteWorker {
+    slot: Arc<(Mutex<Option<RouteJob>>, Condvar)>,
+    result_rx: mpsc::Receiver<RouteBatchResult>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RouteWorker {
+    fn spawn() -> Self {
+        let slot: Arc<(Mutex<Option<RouteJob>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let slot_bg = Arc::clone(&slot);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let handle = std::thread::Builder::new()
+            .name("poe2-astar".to_string())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*slot_bg;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while guard.is_none() && !shutdown_bg.load(Ordering::Relaxed) {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if shutdown_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        guard.take()
+                    };
+
+                    let Some(job) = job else {
+                        continue;
+                    };
+
+                    let mut paths = Vec::with_capacity(job.targets.len());
+                    for (key, goal) in job.targets {
+                        if shutdown_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        // Abort stale batch immediately if a newer generation/area arrived
+                        if let Ok(guard) = slot_bg.0.try_lock() {
+                            if let Some(ref newer) = *guard {
+                                if newer.generation != job.generation || newer.area_hash != job.area_hash {
+                                    break;
+                                }
+                            }
+                        }
+                        let path = find_path(&job.terrain, job.start, goal);
+                        paths.push((key, goal, path));
+                    }
+
+                    let _ = tx.send(RouteBatchResult {
+                        area_hash: job.area_hash,
+                        generation: job.generation,
+                        start: job.start,
+                        paths,
+                    });
+                }
+            })
+            .ok();
+
+        Self {
+            slot,
+            result_rx: rx,
+            shutdown,
+            handle,
+        }
+    }
+
+    fn submit(&self, job: RouteJob) {
+        if let Ok(mut guard) = self.slot.0.lock() {
+            *guard = Some(job);
+            self.slot.1.notify_one();
+        }
+    }
+
+    fn clear_pending(&self) {
+        if let Ok(mut guard) = self.slot.0.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl Drop for RouteWorker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.slot.1.notify_all();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct RadarState {
     poi_db: PoiDatabase,
     cached_area_hash: u32,
     cached_color: [u8; 4],
     map_texture: Option<TextureHandle>,
     map_tex_dims: (f32, f32),
-    last_path_compute: Instant,
-    cached_poi_paths: HashMap<String, Vec<GVec2>>,
+    route_area_hash: u32,
+    route_generation: u64,
+    last_batch_sent: Instant,
+    routes: HashMap<String, TrackedRoute>,
+    reached_keys: HashSet<String>,
+    in_flight_keys: HashSet<String>,
+    worker: RouteWorker,
 }
 
 impl RadarState {
@@ -174,8 +405,13 @@ impl RadarState {
             cached_color: [0; 4],
             map_texture: None,
             map_tex_dims: (0.0, 0.0),
-            last_path_compute: Instant::now() - Duration::from_secs(10),
-            cached_poi_paths: HashMap::new(),
+            route_area_hash: 0,
+            route_generation: 0,
+            last_batch_sent: Instant::now() - Duration::from_secs(10),
+            routes: HashMap::new(),
+            reached_keys: HashSet::new(),
+            in_flight_keys: HashSet::new(),
+            worker: RouteWorker::spawn(),
         }
     }
 
@@ -191,13 +427,122 @@ impl RadarState {
         }
         self.cached_area_hash = area_hash;
         self.cached_color = color;
-        self.cached_poi_paths.clear();
         self.map_texture = None;
         if let Some((w, h, rgba)) = terrain.build_walkable_rgba(color) {
             let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
             let tex = ctx.load_texture("poe2_walkable_map", img, TextureOptions::LINEAR);
             self.map_tex_dims = (w as f32, h as f32);
             self.map_texture = Some(tex);
+        }
+    }
+
+    fn maintain_routes(
+        &mut self,
+        area_hash: u32,
+        terrain: &Arc<TerrainData>,
+        ppos: GVec2,
+        cfg: &RadarConfig,
+        pois: &[PoiTarget],
+    ) {
+        if area_hash != self.route_area_hash {
+            self.route_area_hash = area_hash;
+            self.route_generation = self.route_generation.wrapping_add(1);
+            self.routes.clear();
+            self.reached_keys.clear();
+            self.in_flight_keys.clear();
+            self.worker.clear_pending();
+        }
+
+        // Drain completed background A* batches
+        while let Ok(res) = self.worker.result_rx.try_recv() {
+            if res.area_hash != self.route_area_hash || res.generation != self.route_generation {
+                continue;
+            }
+            for (key, goal, path_opt) in res.paths {
+                self.in_flight_keys.remove(&key);
+                if let Some(waypoints) = path_opt {
+                    if waypoints.len() >= 2 {
+                        let mut tr = TrackedRoute::new(waypoints, res.start, goal);
+                        tr.advance_cursor(ppos);
+                        self.routes.insert(key, tr);
+                    }
+                }
+            }
+        }
+
+        // Safety valve in case an aborted batch dropped some in-flight keys
+        if !self.in_flight_keys.is_empty() && self.last_batch_sent.elapsed() > Duration::from_secs(6) {
+            self.in_flight_keys.clear();
+        }
+
+        if !cfg.show_poi_paths {
+            self.routes.clear();
+            self.in_flight_keys.clear();
+            return;
+        }
+
+        let active_keys: HashSet<&str> = pois
+            .iter()
+            .filter(|p| p.category.route_enabled(cfg))
+            .map(|p| p.key.as_str())
+            .collect();
+        self.routes.retain(|k, _| active_keys.contains(k.as_str()));
+
+        // Update reached flags & advance cursors for every active route
+        let mut replan_candidates: Vec<(f32, &PoiTarget)> = Vec::new();
+        for poi in pois {
+            if !poi.category.route_enabled(cfg) {
+                continue;
+            }
+            let dist = ppos.distance(poi.loc);
+            if cfg.hide_reached_paths {
+                if dist <= POI_REACHED_DIST {
+                    self.reached_keys.insert(poi.key.clone());
+                    self.routes.remove(&poi.key);
+                    continue;
+                }
+                if self.reached_keys.contains(&poi.key) {
+                    continue;
+                }
+            } else if dist <= 15.0 {
+                continue;
+            }
+
+            let needs_replan = if let Some(route) = self.routes.get_mut(&poi.key) {
+                route.advance_cursor(ppos);
+                route.should_replan(ppos, poi.loc)
+            } else {
+                true
+            };
+
+            if needs_replan && !self.in_flight_keys.contains(&poi.key) {
+                replan_candidates.push((dist, poi));
+            }
+        }
+
+        if !replan_candidates.is_empty()
+            && self.last_batch_sent.elapsed().as_millis() >= MIN_REPLAN_SPACING_MS
+        {
+            replan_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let targets: Vec<(String, GVec2)> = replan_candidates
+                .into_iter()
+                .take(MAX_ROUTED_POIS)
+                .map(|(_, poi)| {
+                    self.in_flight_keys.insert(poi.key.clone());
+                    (poi.key.clone(), poi.loc)
+                })
+                .collect();
+
+            if !targets.is_empty() {
+                self.last_batch_sent = Instant::now();
+                self.worker.submit(RouteJob {
+                    area_hash,
+                    generation: self.route_generation,
+                    terrain: Arc::clone(terrain),
+                    start: ppos,
+                    targets,
+                });
+            }
         }
     }
 
@@ -389,23 +734,8 @@ impl RadarState {
             }
         }
 
-        // Throttled A* path recomputation for enabled POI categories
-        if cfg.show_poi_paths && !pois.is_empty() && self.last_path_compute.elapsed().as_millis() >= 300 {
-            self.last_path_compute = Instant::now();
-            self.cached_poi_paths.clear();
-            let mut route_candidates: Vec<(f32, &PoiTarget)> = pois
-                .iter()
-                .filter(|p| p.category.route_enabled(cfg))
-                .map(|p| (snap.player_grid.distance(p.loc), p))
-                .filter(|(d, _)| *d > 15.0)
-                .collect();
-            route_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            for (_, poi) in route_candidates.into_iter().take(16) {
-                if let Some(path) = find_path(terrain, snap.player_grid, poi.loc) {
-                    self.cached_poi_paths.insert(poi.key.clone(), path);
-                }
-            }
-        }
+        // Smart background A* route tracking + cursor advancing + Hide Reached
+        self.maintain_routes(snap.area_hash, terrain, snap.player_grid, cfg, &pois);
 
         if cfg.draw_large_map && snap.large_map.is_visible && !snap.world_map_visible {
             let lm = &snap.large_map;
@@ -529,7 +859,13 @@ impl RadarState {
                 let line_alpha = (cfg.poi_line_opacity.clamp(0.05, 1.0) * 255.0).round() as u8;
                 let straight_alpha = ((cfg.poi_line_opacity.clamp(0.05, 1.0) * 0.8) * 255.0).round() as u8;
 
-                if cfg.show_straight_line && poi.category.route_enabled(cfg) && ppos.distance(loc) > 12.0 {
+                let is_reached = cfg.hide_reached_paths && self.reached_keys.contains(&poi.key);
+
+                if cfg.show_straight_line
+                    && !is_reached
+                    && poi.category.route_enabled(cfg)
+                    && ppos.distance(loc) > 12.0
+                {
                     let clear = is_line_clear(terrain, ppos, loc);
                     let col = if clear {
                         Color32::from_rgba_unmultiplied(60, 255, 100, straight_alpha)
@@ -539,21 +875,22 @@ impl RadarState {
                     painter.line_segment([p_screen, pos], Stroke::new(1.0_f32, col));
                 }
 
-                if cfg.show_poi_paths && poi.category.route_enabled(cfg) {
-                    if let Some(path) = self.cached_poi_paths.get(&poi.key) {
-                        if path.len() >= 2 {
+                if cfg.show_poi_paths && !is_reached && poi.category.route_enabled(cfg) {
+                    if let Some(route) = self.routes.get(&poi.key) {
+                        if route.waypoints.len() >= 2 && route.cursor < route.waypoints.len() {
                             let col = poi.category.route_color(line_alpha);
                             let shadow = Color32::from_rgba_unmultiplied(0, 0, 0, (line_alpha as f32 * 0.55) as u8);
-                            let pts: Vec<Pos2> = path
-                                .iter()
-                                .map(|pt| {
-                                    let h = terrain.height_at(pt.x as usize, pt.y as usize);
-                                    let s = proj.grid_delta_to_screen(*pt - ppos, -ph + h);
-                                    Pos2::new(s.x, s.y)
-                                })
-                                .collect();
-                            painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.4_f32, shadow)));
-                            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, col)));
+                            let mut pts = Vec::with_capacity(route.waypoints.len() - route.cursor + 1);
+                            pts.push(p_screen);
+                            for pt in &route.waypoints[route.cursor..] {
+                                let h = terrain.height_at(pt.x as usize, pt.y as usize);
+                                let s = proj.grid_delta_to_screen(*pt - ppos, -ph + h);
+                                pts.push(Pos2::new(s.x, s.y));
+                            }
+                            if pts.len() >= 2 {
+                                painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.4_f32, shadow)));
+                                painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, col)));
+                            }
                         }
                     }
                 }
@@ -870,6 +1207,10 @@ impl Plugin for RadarState {
             &mut r.show_poi_paths,
             "Show A* Corridor Routes (from you to targets)",
         );
+        ui.checkbox(
+            &mut r.hide_reached_paths,
+            "Hide Reached Routes (resets on area change)",
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label("Route to:");
             ui.checkbox(&mut r.route_exits, "Exits / Stairs");
@@ -910,5 +1251,33 @@ impl Plugin for RadarState {
                 "Mechanics (Breach/Delirium/Ritual/Abyss)",
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_cursor_advances_and_detects_off_path() {
+        let waypoints = vec![
+            GVec2::new(0.0, 0.0),
+            GVec2::new(50.0, 0.0),
+            GVec2::new(100.0, 0.0),
+            GVec2::new(150.0, 0.0),
+        ];
+        let mut route = TrackedRoute::new(waypoints, GVec2::new(0.0, 0.0), GVec2::new(150.0, 0.0));
+        assert_eq!(route.cursor, 1);
+
+        // Walking past first intermediate waypoint advances cursor
+        route.advance_cursor(GVec2::new(55.0, 2.0));
+        assert_eq!(route.cursor, 2);
+        assert!(!route.should_replan(GVec2::new(55.0, 2.0), GVec2::new(150.0, 0.0)));
+
+        // Walking way off the corridor triggers replan
+        assert!(route.should_replan(GVec2::new(55.0, 40.0), GVec2::new(150.0, 0.0)));
+
+        // Goal drift triggers replan
+        assert!(route.should_replan(GVec2::new(55.0, 2.0), GVec2::new(165.0, 0.0)));
     }
 }
