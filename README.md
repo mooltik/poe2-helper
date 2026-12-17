@@ -2,7 +2,7 @@
 
 Lightweight native overlay for **Path of Exile 2** written in Rust — works on **Windows** and **Linux (Wayland)**.
 
-- **Version:** `0.2.0`
+- **Version:** `0.2.1`
 - **Platforms:** Windows (`x86_64`) & Linux Wayland (`x86_64`)
 - **License:** MIT License ([LICENSE](LICENSE))
 
