@@ -14,9 +14,24 @@ pub fn is_valid_addr(addr: u64) -> bool {
     addr >= MIN_VALID_ADDR && addr <= MAX_USER_ADDR
 }
 
+fn is_poe2_exe_name(name: &str) -> bool {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("pathofexile")
+        && base.ends_with(".exe")
+        && !base.contains("installer")
+        && !base.contains("updater")
+        && !base.contains("launcher")
+        && !base.contains("crash")
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::is_valid_addr;
+    use super::{is_poe2_exe_name, is_valid_addr};
     use anyhow::{anyhow, Context, Result};
     use libc::{iovec, pid_t, process_vm_readv};
     use std::fs;
@@ -32,6 +47,7 @@ mod platform {
     impl ProcessMemory {
         pub fn find_poe2() -> Result<Self> {
             let mut candidates = Vec::new();
+            let mut attach_errs = Vec::new();
             for entry in fs::read_dir("/proc").context("reading /proc")? {
                 let entry = match entry {
                     Ok(e) => e,
@@ -52,28 +68,46 @@ mod platform {
                 {
                     continue;
                 }
-                if comm.trim().eq_ignore_ascii_case("PathOfExile.exe")
-                    || cmdline_str.contains("PathOfExile.exe")
-                {
-                    if let Ok(proc_mem) = Self::inspect_pe_module(pid, "PathOfExile.exe") {
-                        candidates.push(proc_mem);
+                let matched_exe = cmdline_str
+                    .split(['\0', ' '])
+                    .find(|tok| is_poe2_exe_name(tok))
+                    .map(|tok| tok.rsplit(['/', '\\']).next().unwrap_or(tok).to_string())
+                    .or_else(|| {
+                        let c = comm.trim();
+                        if c.to_ascii_lowercase().starts_with("pathofexile") {
+                            Some(c.to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                if let Some(exe_name) = matched_exe {
+                    match Self::inspect_pe_module(pid, &exe_name) {
+                        Ok(proc_mem) => candidates.push(proc_mem),
+                        Err(e) => attach_errs.push(format!("{exe_name} (PID {pid}): {e}")),
                     }
                 }
             }
-            candidates
-                .into_iter()
-                .max_by_key(|c| c.module_size)
-                .ok_or_else(|| {
-                    anyhow!("PathOfExile.exe process not found (or missing ptrace permission)")
-                })
+            if let Some(best) = candidates.into_iter().max_by_key(|c| c.module_size) {
+                return Ok(best);
+            }
+            if let Some(first_err) = attach_errs.first() {
+                return Err(anyhow!(
+                    "Found PoE 2 ({first_err}) - check cap_sys_ptrace+eip"
+                ));
+            }
+            Err(anyhow!(
+                "PathOfExile*.exe process not found (or missing ptrace permission)"
+            ))
         }
 
         fn inspect_pe_module(pid: pid_t, module_name: &str) -> Result<Self> {
             let maps = fs::read_to_string(format!("/proc/{pid}/maps"))?;
+            let needle = module_name.to_ascii_lowercase();
             let mut candidate_starts = Vec::new();
             let mut fallback_end = 0u64;
             for line in maps.lines() {
-                if !line.contains(module_name) {
+                if !line.to_ascii_lowercase().contains(&needle) {
                     continue;
                 }
                 let Some(range) = line.split_whitespace().next() else {
@@ -166,21 +200,24 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::is_valid_addr;
+    use super::{is_poe2_exe_name, is_valid_addr};
     use anyhow::{anyhow, Result};
     use std::ffi::c_void;
     use std::io;
     use std::mem::size_of;
     use std::sync::Arc;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
         MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::ProcessStatus::{
+        EnumProcessModulesEx, GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
 
     #[derive(Debug)]
@@ -225,44 +262,77 @@ mod platform {
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
 
             let mut candidates = Vec::new();
+            let mut attach_errs = Vec::new();
             let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
             while ok != 0 {
                 let exe = utf16_cstr(&entry.szExeFile);
-                if exe.eq_ignore_ascii_case("PathOfExile.exe")
-                    || exe.eq_ignore_ascii_case("PathOfExileSteam.exe")
-                    || exe.eq_ignore_ascii_case("PathOfExile_x64.exe")
-                    || exe.eq_ignore_ascii_case("PathOfExile_x64Steam.exe")
-                {
-                    if let Ok(pm) = Self::attach_pid(entry.th32ProcessID, &exe) {
-                        candidates.push(pm);
+                if is_poe2_exe_name(&exe) {
+                    match Self::attach_pid(entry.th32ProcessID, &exe) {
+                        Ok(pm) => candidates.push(pm),
+                        Err(e) => attach_errs.push(format!("{exe} (PID {}): {e}", entry.th32ProcessID)),
                     }
                 }
                 ok = unsafe { Process32NextW(snap, &mut entry) };
             }
 
-            candidates
-                .into_iter()
-                .max_by_key(|c| c.module_size)
-                .ok_or_else(|| {
-                    anyhow!("PathOfExile.exe process not found (run as Administrator if needed)")
-                })
+            if let Some(best) = candidates.into_iter().max_by_key(|c| c.module_size) {
+                return Ok(best);
+            }
+            if let Some(first_err) = attach_errs.first() {
+                return Err(anyhow!(
+                    "Found {first_err} — try running poe2-helper as Administrator"
+                ));
+            }
+            Err(anyhow!(
+                "PathOfExile*.exe not found (launch PoE 2 or run as Administrator)"
+            ))
         }
 
         fn attach_pid(pid: u32, exe_name: &str) -> Result<Self> {
-            let h = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid) };
+            let h = unsafe {
+                OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            };
             if h.is_null() {
                 return Err(anyhow!(
-                    "OpenProcess({pid}) failed: {}",
+                    "OpenProcess denied/failed ({})",
                     io::Error::last_os_error()
                 ));
             }
             let handle = Arc::new(HandleGuard(h));
 
+            // Prefer EnumProcessModulesEx + GetModuleInformation (reliable with QUERY_LIMITED_INFORMATION)
+            let mut needed = 0u32;
+            let mut mods = [0 as HMODULE; 64];
+            let enum_ok = unsafe {
+                EnumProcessModulesEx(
+                    h,
+                    mods.as_mut_ptr(),
+                    (mods.len() * size_of::<HMODULE>()) as u32,
+                    &mut needed,
+                    LIST_MODULES_ALL,
+                )
+            };
+            if enum_ok != 0 && needed >= size_of::<HMODULE>() as u32 {
+                let mut info: MODULEINFO = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    GetModuleInformation(h, mods[0], &mut info, size_of::<MODULEINFO>() as u32)
+                } != 0
+                {
+                    return Ok(Self {
+                        pid,
+                        base_address: info.lpBaseOfDll as usize as u64,
+                        module_size: info.SizeOfImage as usize,
+                        handle,
+                    });
+                }
+            }
+
+            // Fallback to ToolHelp32 module snapshot
             let msnap =
                 unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
             if msnap == INVALID_HANDLE_VALUE {
                 return Err(anyhow!(
-                    "CreateToolhelp32Snapshot(MODULE, {pid}) failed: {}",
+                    "Module lookup failed ({})",
                     io::Error::last_os_error()
                 ));
             }

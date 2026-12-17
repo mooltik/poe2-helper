@@ -292,14 +292,16 @@ pub fn draw_alerts_and_hud(
         }
     }
 
-    // 3. Compact Status / Alerts HUD
-    if !cfg.show_hud_panel && !menu_open {
+    // 3. Compact Status / Alerts HUD (only shown once connected, when menu is open, or on a real attach error like Access Denied)
+    let has_attach_warning = snap.status_msg.contains("Found ") || snap.status_msg.contains("pattern");
+    if (!cfg.show_hud_panel && !menu_open) || (!snap.connected && !menu_open && !has_attach_warning) {
         return;
     }
 
     let mut lines: Vec<(String, Color32)> = Vec::new();
     if !snap.connected {
-        lines.push((format!("PoE2 Helper | {}", snap.status_msg), Color32::from_rgb(255, 180, 90)));
+        let short_msg = snap.status_msg.strip_prefix("Waiting for PoE 2: ").unwrap_or(&snap.status_msg);
+        lines.push((format!("PoE2 Helper | {short_msg}"), Color32::from_rgb(255, 180, 90)));
     } else if snap.state == GameStateKind::InGame {
         let hp = snap.player_life.health.current;
         let hp_u = snap.player_life.health.unreserved();

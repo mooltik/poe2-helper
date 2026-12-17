@@ -217,7 +217,7 @@ mod platform {
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title == "Path of Exile 2" {
+            if title.eq_ignore_ascii_case("Path of Exile 2") {
                 let out = lparam as *mut HWND;
                 *out = hwnd;
                 return 0;
