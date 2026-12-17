@@ -20,7 +20,7 @@ pub const UI_ROOT_PTR: usize = 0xB8;
 // AreaInstanceOffsets
 pub const AREA_CURRENT_LEVEL: usize = 0x0CC;
 pub const AREA_CURRENT_HASH: usize = 0x12C;
-pub const AREA_ENVIRONMENTS_VEC: usize = 0x520;
+pub const AREA_ENVIRONMENTS_VEC: usize = 0x508;
 pub const AREA_LOCAL_PLAYER_SERVER_DATA: usize = 0x5C8;
 pub const AREA_LOCAL_PLAYER_PTR: usize = 0x5E8; // 0x5C8 + 0x20
 pub const AREA_AWAKE_ENTITIES_MAP: usize = 0x750;
@@ -86,7 +86,7 @@ pub const POSITIONED_REACTION: usize = 0x1E0; // u8; (reaction & 0x7F) == 1 => f
 pub const LIFE_HEALTH_OFFSET: usize = 0x1B0;
 pub const LIFE_MANA_OFFSET: usize = 0x208;
 pub const LIFE_ES_OFFSET: usize = 0x248;
-pub const LIFE_WARD_OFFSET: usize = 0x2E8;
+pub const LIFE_WARD_OFFSET: usize = 0x338;
 pub const VITAL_RESERVED_FLAT: usize = 0x10;
 pub const VITAL_RESERVED_PCT: usize = 0x14;
 pub const VITAL_REGEN: usize = 0x28;
@@ -169,9 +169,14 @@ pub const CHARGES_INTERNAL_PTR: usize = 0x10;
 pub const CHARGES_CURRENT: usize = 0x18;
 pub const CHARGES_PER_USE: usize = 0x18;
 
-// ImportantUiElementsOffsets & UiElementBaseOffset
-pub const UI_LEFT_PANEL_PTR: usize = 0x700;
-pub const UI_RIGHT_PANEL_PTR: usize = 0x708;
+// ImportantUiElementsOffsets & UiElementBaseOffset (PoE2 1.0.0c)
+pub const UI_LEFT_PANEL_PTR: usize = 0x710;
+pub const UI_RIGHT_PANEL_PTR: usize = 0x718;
+pub const UI_PASSIVE_TREE_PANEL_PTR: usize = 0x770;
+pub const UI_ATLAS_SKILLS_PANEL_PTR: usize = 0x778;
+pub const UI_WORLD_MAP_PANEL_PTR: usize = 0x7C8;
+pub const UI_MAP_PARENT_PTR: usize = 0x808;
+pub const UI_CONTROLLER_MAP_PARENT_PTR: usize = 0xB88;
 pub const UI_ELEM_SELF: usize = 0x008;
 pub const UI_ELEM_CHILDREN_VEC: usize = 0x010;
 pub const UI_ELEM_PARENT_PTR: usize = 0x0B8;

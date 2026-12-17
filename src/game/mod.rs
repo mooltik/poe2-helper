@@ -369,12 +369,25 @@ impl GameReader {
         let cull_size = mem.read::<i32>(offsets.game_cull_size_addr).unwrap_or(0);
         let scale = WindowScale::compute(win_w, win_h, cull_size);
         if is_valid_addr(ui_mgr_addr) {
-            if let Ok(ubuf) = mem.read_bytes(ui_mgr_addr, 0x720) {
+            if let Ok(ubuf) = mem.read_bytes(ui_mgr_addr, UI_CONTROLLER_MAP_PARENT_PTR + 8) {
                 let left_p = read_val::<u64>(&ubuf, UI_LEFT_PANEL_PTR).unwrap_or(0);
                 let right_p = read_val::<u64>(&ubuf, UI_RIGHT_PANEL_PTR).unwrap_or(0);
-                let world_map_p = resolve_child_addr(&mem, ui_mgr_addr, &[23, 0]);
-                let passive_p = resolve_child_addr(&mem, ui_mgr_addr, &[25, 2]);
-                let atlas_skills_p = resolve_child_addr(&mem, ui_mgr_addr, &[26, 0]);
+
+                let world_map_parent = read_val::<u64>(&ubuf, UI_WORLD_MAP_PANEL_PTR)
+                    .filter(|&p| is_valid_addr(p))
+                    .unwrap_or_else(|| resolve_child_addr(&mem, ui_mgr_addr, &[23]));
+                let world_map_p = resolve_child_addr(&mem, world_map_parent, &[0]);
+
+                let passive_parent = read_val::<u64>(&ubuf, UI_PASSIVE_TREE_PANEL_PTR)
+                    .filter(|&p| is_valid_addr(p))
+                    .unwrap_or_else(|| resolve_child_addr(&mem, ui_mgr_addr, &[25]));
+                let passive_p = resolve_child_addr(&mem, passive_parent, &[2]);
+
+                let atlas_parent = read_val::<u64>(&ubuf, UI_ATLAS_SKILLS_PANEL_PTR)
+                    .filter(|&p| is_valid_addr(p))
+                    .unwrap_or_else(|| resolve_child_addr(&mem, ui_mgr_addr, &[26]));
+                let atlas_skills_p = resolve_child_addr(&mem, atlas_parent, &[0]);
+
                 snap.world_map_visible = is_ui_visible(&mem, world_map_p, ui_mgr_addr);
                 snap.any_large_panel_open = is_ui_visible(&mem, left_p, ui_mgr_addr)
                     || is_ui_visible(&mem, right_p, ui_mgr_addr)
@@ -382,8 +395,16 @@ impl GameReader {
                     || is_ui_visible(&mem, passive_p, ui_mgr_addr)
                     || is_ui_visible(&mem, atlas_skills_p, ui_mgr_addr);
 
-                let large_map_addr = resolve_child_addr(&mem, ui_mgr_addr, &[6, 0]);
-                let mini_map_addr = resolve_child_addr(&mem, ui_mgr_addr, &[6, 1]);
+                let map_parent = read_val::<u64>(&ubuf, UI_MAP_PARENT_PTR)
+                    .filter(|&p| is_valid_addr(p))
+                    .or_else(|| {
+                        read_val::<u64>(&ubuf, UI_CONTROLLER_MAP_PARENT_PTR)
+                            .filter(|&p| is_valid_addr(p))
+                    })
+                    .unwrap_or_else(|| resolve_child_addr(&mem, ui_mgr_addr, &[6]));
+
+                let large_map_addr = resolve_child_addr(&mem, map_parent, &[0]);
+                let mini_map_addr = resolve_child_addr(&mem, map_parent, &[1]);
                 snap.large_map = read_map_ui_element(&mem, large_map_addr, &scale, ui_mgr_addr);
                 snap.mini_map = read_map_ui_element(&mem, mini_map_addr, &scale, ui_mgr_addr);
             }
@@ -493,21 +514,24 @@ impl GameReader {
                 }
             }
             let meta = &self.entity_meta_cache[&e_ptr];
-            if meta.kind == EntityKind::Unknown {
+            let has_landmark_icon = meta.minimap_icon.is_some();
+            if meta.kind == EntityKind::Unknown && !has_landmark_icon {
                 continue;
             }
             if let Some(esnap) = update_entity_dynamic(&mem, meta) {
                 if esnap.is_opened_or_used || esnap.is_dead {
                     self.far_tracked.remove(&esnap.id);
-                } else if matches!(
-                    esnap.kind,
-                    EntityKind::Chest { strongbox: true }
-                        | EntityKind::Quest
-                        | EntityKind::Transition
-                        | EntityKind::BossCheckpoint
-                        | EntityKind::Shrine
-                        | EntityKind::Abyss
-                ) || (esnap.kind == EntityKind::Monster && esnap.rarity == entity::Rarity::Unique)
+                } else if has_landmark_icon
+                    || matches!(
+                        esnap.kind,
+                        EntityKind::Chest { strongbox: true }
+                            | EntityKind::Quest
+                            | EntityKind::Transition
+                            | EntityKind::BossCheckpoint
+                            | EntityKind::Shrine
+                            | EntityKind::Abyss
+                    )
+                    || (esnap.kind == EntityKind::Monster && esnap.rarity == entity::Rarity::Unique)
                 {
                     self.far_tracked.insert(esnap.id, esnap.clone());
                 }
@@ -542,15 +566,17 @@ impl GameReader {
                     }
                 }
                 let meta = &self.entity_meta_cache[&e_ptr];
-                let interesting = matches!(
-                    meta.kind,
-                    EntityKind::Chest { strongbox: true }
-                        | EntityKind::Quest
-                        | EntityKind::Transition
-                        | EntityKind::BossCheckpoint
-                        | EntityKind::Shrine
-                        | EntityKind::Abyss
-                ) || (meta.kind == EntityKind::Monster && meta.rarity == entity::Rarity::Unique);
+                let interesting = meta.minimap_icon.is_some()
+                    || matches!(
+                        meta.kind,
+                        EntityKind::Chest { strongbox: true }
+                            | EntityKind::Quest
+                            | EntityKind::Transition
+                            | EntityKind::BossCheckpoint
+                            | EntityKind::Shrine
+                            | EntityKind::Abyss
+                    )
+                    || (meta.kind == EntityKind::Monster && meta.rarity == entity::Rarity::Unique);
                 if interesting {
                     if let Some(esnap) = update_entity_dynamic(&mem, meta) {
                         if !esnap.is_opened_or_used && !esnap.is_dead {

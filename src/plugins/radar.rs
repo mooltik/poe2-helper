@@ -59,10 +59,35 @@ struct PoiTarget {
     draw_label: bool,
 }
 
+fn matches_area_key(area_id: &str, key_pattern: &str) -> bool {
+    if key_pattern == "common" || key_pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = key_pattern.strip_suffix('*') {
+        return area_id.starts_with(prefix);
+    }
+    area_id == key_pattern
+}
+
+fn matches_minimap_landmark(icon_name: &str, landmark_key: &str) -> bool {
+    let base = landmark_key.strip_prefix("minimap:").unwrap_or(landmark_key);
+    icon_name == base
+        || icon_name == format!("{base}Active")
+        || icon_name == format!("{base}Inactive")
+}
+
 fn classify_tgt_poi(tgt_key: &str, label: &str) -> PoiCategory {
     let kl = tgt_key.to_ascii_lowercase();
     let ll = label.to_ascii_lowercase();
-    if ll.contains("boss") || ll.contains("arena") || kl.contains("boss") || ll.starts_with("to devourer") {
+    if ll.contains("boss")
+        || ll.contains("arena")
+        || ll.contains("magnus,")
+        || kl.contains("boss")
+        || kl.contains("arena")
+        || kl.contains("pleasuredaddy")
+        || kl.contains("blightcore")
+        || ll.starts_with("to devourer")
+    {
         return PoiCategory::Boss;
     }
     if ll.contains("vault")
@@ -78,7 +103,10 @@ fn classify_tgt_poi(tgt_key: &str, label: &str) -> PoiCategory {
     {
         return PoiCategory::Stash;
     }
-    if (ll.contains('(') && !ll.contains("(waypoint)"))
+    if tgt_key.starts_with("entity:")
+        || tgt_key.starts_with("minimap:")
+        || kl.contains("landmark")
+        || (ll.contains('(') && !ll.contains("(waypoint)"))
         || ll.contains("quest")
         || ll.contains("hut")
         || ll.contains("altar")
@@ -89,6 +117,18 @@ fn classify_tgt_poi(tgt_key: &str, label: &str) -> PoiCategory {
         || ll.contains("support gem")
         || ll.contains("spirit")
         || ll.contains("passive")
+        || ll.contains("encounter")
+        || ll.contains("puzzle")
+        || ll.contains("ambush")
+        || ll.contains("caretaker")
+        || ll.contains("sculptor")
+        || ll.contains("waterwheel")
+        || ll.contains("cellar")
+        || ll.contains("prison")
+        || ll.contains("greenhouse")
+        || ll.contains("cannoneer")
+        || ll.contains("cockroach den")
+        || ll.contains("blighted nest")
     {
         return PoiCategory::SideQuest;
     }
@@ -183,23 +223,32 @@ impl RadarState {
             self.ensure_map_texture(ctx, snap.area_hash, terrain, cfg.walkable_color);
         }
 
-        // Collect POI targets for current area (terrain TGTs + live entities)
+        // Collect POI targets for current area (terrain TGTs + entity/minimap landmarks + live entities)
         let mut pois: Vec<PoiTarget> = Vec::new();
-        for area_key in [snap.area_id.as_str(), "common"] {
-            if let Some(map) = self.poi_db.important_by_area.get(area_key) {
-                for (tgt_key, label) in map {
-                    if let Some(locs) = terrain.tgt_locations.get(tgt_key) {
-                        let cat = classify_tgt_poi(tgt_key, label);
-                        for (idx, &loc) in locs.iter().enumerate() {
-                            pois.push(PoiTarget {
-                                key: format!("{area_key}|{tgt_key}|{idx}"),
-                                label: label.clone(),
-                                loc,
-                                category: cat,
-                                draw_label: true,
-                            });
-                        }
+        let mut entity_landmark_rules: Vec<(&str, &str, &str, PoiCategory)> = Vec::new();
+        let mut seen_ent_ids = HashSet::new();
+
+        for (area_key, map) in &self.poi_db.important_by_area {
+            if !matches_area_key(&snap.area_id, area_key) {
+                continue;
+            }
+            for (tgt_key, label) in map {
+                let cat = classify_tgt_poi(tgt_key, label);
+                if let Some(locs) = terrain.tgt_locations.get(tgt_key) {
+                    for (idx, &loc) in locs.iter().enumerate() {
+                        pois.push(PoiTarget {
+                            key: format!("{area_key}|{tgt_key}|{idx}"),
+                            label: label.clone(),
+                            loc,
+                            category: cat,
+                            draw_label: true,
+                        });
                     }
+                } else if tgt_key.starts_with("entity:")
+                    || tgt_key.starts_with("minimap:")
+                    || !tgt_key.contains(".tdtx")
+                {
+                    entity_landmark_rules.push((area_key.as_str(), tgt_key.as_str(), label.as_str(), cat));
                 }
             }
         }
@@ -247,57 +296,95 @@ impl RadarState {
             }
         }
 
-        // Add live entity route targets (mini-bosses, quest items/objects, strongboxes, valuable drops, mechanics)
-        if cfg.show_poi_paths {
-            let mut seen_ent_ids = HashSet::new();
-            for ent in snap.entities.iter().chain(snap.far_entities.iter()) {
-                if !seen_ent_ids.insert(ent.id) {
-                    continue;
-                }
-                let cat_opt = match &ent.kind {
-                    EntityKind::Monster
-                        if !ent.is_dead && !ent.is_friendly && ent.rarity == Rarity::Unique =>
-                    {
-                        Some(PoiCategory::Boss)
-                    }
-                    EntityKind::BossCheckpoint => Some(PoiCategory::Boss),
-                    EntityKind::Quest if !ent.is_opened_or_used => Some(PoiCategory::SideQuest),
-                    EntityKind::Chest { strongbox: true } if !ent.is_opened_or_used => {
-                        Some(PoiCategory::Stash)
-                    }
-                    EntityKind::Chest { strongbox: false }
-                        if !ent.is_opened_or_used
-                            && matches!(ent.rarity, Rarity::Rare | Rarity::Unique) =>
-                    {
-                        Some(PoiCategory::Stash)
-                    }
-                    EntityKind::WorldItem { is_quest, is_unique } => {
-                        if *is_quest {
-                            Some(PoiCategory::SideQuest)
-                        } else if *is_unique {
-                            Some(PoiCategory::ValuableItem)
-                        } else {
-                            None
+        // Match entity:/minimap: landmarks + live entity route targets
+        let mut matched_landmark_keys: HashSet<String> = HashSet::new();
+        for ent in snap.entities.iter().chain(snap.far_entities.iter()) {
+            if !seen_ent_ids.insert(ent.id) {
+                continue;
+            }
+            if !ent.is_dead && !ent.is_opened_or_used && !entity_landmark_rules.is_empty() {
+                let mut matched_landmark = false;
+                for &(area_key, pat_key, label, cat) in &entity_landmark_rules {
+                    let is_match = if let Some(paths_list) = pat_key.strip_prefix("entity:") {
+                        paths_list.split('|').any(|p| ent.path.eq_ignore_ascii_case(p))
+                    } else if pat_key.starts_with("minimap:") {
+                        ent.minimap_icon
+                            .as_deref()
+                            .map(|ic| matches_minimap_landmark(ic, pat_key))
+                            .unwrap_or(false)
+                    } else {
+                        ent.path.eq_ignore_ascii_case(pat_key)
+                    };
+                    if is_match {
+                        let uniq_key = format!("land|{area_key}|{pat_key}");
+                        if matched_landmark_keys.insert(uniq_key.clone()) {
+                            pois.push(PoiTarget {
+                                key: uniq_key,
+                                label: label.to_string(),
+                                loc: ent.grid_pos,
+                                category: cat,
+                                draw_label: true,
+                            });
+                            matched_landmark = true;
                         }
                     }
-                    EntityKind::Shrine if !ent.is_opened_or_used => Some(PoiCategory::Mechanic),
-                    EntityKind::Breach
-                    | EntityKind::Delirium
-                    | EntityKind::Ritual
-                    | EntityKind::Expedition
-                    | EntityKind::Abyss => Some(PoiCategory::Mechanic),
-                    _ => None,
-                };
-                if let Some(cat) = cat_opt {
-                    if cat.route_enabled(cfg) {
-                        pois.push(PoiTarget {
-                            key: format!("ent|{}", ent.id),
-                            label: ent.label.clone(),
-                            loc: ent.grid_pos,
-                            category: cat,
-                            draw_label: false,
-                        });
+                }
+                if matched_landmark {
+                    continue;
+                }
+            }
+
+            if !cfg.show_poi_paths {
+                continue;
+            }
+            let cat_opt = match &ent.kind {
+                EntityKind::Monster
+                    if !ent.is_dead && !ent.is_friendly && ent.rarity == Rarity::Unique =>
+                {
+                    Some(PoiCategory::Boss)
+                }
+                EntityKind::BossCheckpoint => Some(PoiCategory::Boss),
+                EntityKind::Transition
+                    if !ent.label.to_ascii_lowercase().contains("waypoint") =>
+                {
+                    Some(PoiCategory::Exit)
+                }
+                EntityKind::Quest if !ent.is_opened_or_used => Some(PoiCategory::SideQuest),
+                EntityKind::Chest { strongbox: true } if !ent.is_opened_or_used => {
+                    Some(PoiCategory::Stash)
+                }
+                EntityKind::Chest { strongbox: false }
+                    if !ent.is_opened_or_used
+                        && matches!(ent.rarity, Rarity::Rare | Rarity::Unique) =>
+                {
+                    Some(PoiCategory::Stash)
+                }
+                EntityKind::WorldItem { is_quest, is_unique } => {
+                    if *is_quest {
+                        Some(PoiCategory::SideQuest)
+                    } else if *is_unique {
+                        Some(PoiCategory::ValuableItem)
+                    } else {
+                        None
                     }
+                }
+                EntityKind::Shrine if !ent.is_opened_or_used => Some(PoiCategory::Mechanic),
+                EntityKind::Breach
+                | EntityKind::Delirium
+                | EntityKind::Ritual
+                | EntityKind::Expedition
+                | EntityKind::Abyss => Some(PoiCategory::Mechanic),
+                _ => None,
+            };
+            if let Some(cat) = cat_opt {
+                if cat.route_enabled(cfg) {
+                    pois.push(PoiTarget {
+                        key: format!("ent|{}", ent.id),
+                        label: ent.label.clone(),
+                        loc: ent.grid_pos,
+                        category: cat,
+                        draw_label: false,
+                    });
                 }
             }
         }

@@ -97,6 +97,16 @@ fn main() -> Result<()> {
                 (w, h, non_zero)
             });
             println!("Terrain: {}x{} bpr={} TGTs={} map_tex={:?}", t.grid_width, t.grid_height, t.bytes_per_row, t.tgt_locations.len(), border_px);
+            let db = plugins::radar::PoiDatabase::load();
+            if let Some(area_map) = db.important_by_area.get(&snap.area_id) {
+                for (k, lbl) in area_map {
+                    if let Some(locs) = t.tgt_locations.get(k) {
+                        println!("  POI TGT matched: {} -> {:?} ({})", lbl, locs, k);
+                    } else {
+                        println!("  POI TGT defined (not in current tile set): {} ({})", lbl, k);
+                    }
+                }
+            }
         }
         return Ok(());
     }
